@@ -18,22 +18,22 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
       - name: Cache Gradle packages and wrapper
         id: gradle-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('package.json', 'capacitor.config.ts') }}
+          key: gradle-android-${{ hashFiles('package.json', 'capacitor.config.ts', 'scripts/patch-android-gradle.mjs') }}
           restore-keys: |
             gradle-android-
       - name: Install dependencies and configure Capacitor Android
@@ -137,7 +137,7 @@ jobs:
 
           rm -f "$KEYSTORE_PATH" /tmp/aligned.apk
           ls -lh ../out-android/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-android
           path: |
@@ -149,8 +149,8 @@ jobs:
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: Install dependencies and build Windows installers (.exe)
@@ -159,7 +159,7 @@ jobs:
           npm install --legacy-peer-deps --no-save electron electron-builder
           npm run build
           npx electron-builder --win --publish never --config electron-builder.yml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-windows
           path: release-desktop/*.exe
@@ -169,8 +169,8 @@ jobs:
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: Install dependencies and build macOS DMG/APP
@@ -179,7 +179,7 @@ jobs:
           npm install --legacy-peer-deps --no-save electron electron-builder
           npm run build
           npx electron-builder --mac --publish never --config electron-builder.yml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-macos
           path: |
@@ -190,8 +190,8 @@ jobs:
     needs: [build-android, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Assemble RiveraVSPlayer-Instaladores.zip
@@ -211,7 +211,7 @@ jobs:
           Depois de instalado, funciona 100% offline sem precisar de internet.
           EOF
           zip -r RiveraVSPlayer-Instaladores.zip RiveraVSPlayer-Instaladores/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RiveraVSPlayer-Instaladores-ZIP
           path: RiveraVSPlayer-Instaladores.zip

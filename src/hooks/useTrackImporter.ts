@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { detectBpmAndOffset } from '../audio/audioUtils';
+import { detectBpmAndOffsetAsync } from '../audio/audioUtils';
 import {
   saveActiveIds,
   saveAudioBlobToDB,
@@ -33,6 +33,10 @@ interface UseTrackImporterOptions {
   blobCacheRef: React.MutableRefObject<Map<string, Blob>>;
   maxBlobCache: number;
   allTracksCustomOrderRef: React.MutableRefObject<boolean>;
+  isUnlocked?: boolean;
+  trialRemaining?: number;
+  onTrialImported?: (count: number) => void;
+  onTrialLimitReached?: (info: { addedCount: number; rejectedCount: number }) => void;
   setTracks: React.Dispatch<React.SetStateAction<PracticeTrack[]>>;
   setSetlists: React.Dispatch<React.SetStateAction<Setlist[]>>;
   setActiveTrackId: React.Dispatch<React.SetStateAction<string>>;
@@ -48,6 +52,10 @@ export function useTrackImporter({
   blobCacheRef,
   maxBlobCache,
   allTracksCustomOrderRef,
+  isUnlocked = true,
+  trialRemaining = Number.MAX_SAFE_INTEGER,
+  onTrialImported,
+  onTrialLimitReached,
   setTracks,
   setSetlists,
   setActiveTrackId,
@@ -56,6 +64,14 @@ export function useTrackImporter({
   emptyErrorLabel,
   storageErrorLabel,
 }: UseTrackImporterOptions) {
+  const isUnlockedRef = useRef(isUnlocked);
+  isUnlockedRef.current = isUnlocked;
+  const trialRemainingRef = useRef(trialRemaining);
+  trialRemainingRef.current = trialRemaining;
+  const onTrialImportedRef = useRef(onTrialImported);
+  onTrialImportedRef.current = onTrialImported;
+  const onTrialLimitReachedRef = useRef(onTrialLimitReached);
+  onTrialLimitReachedRef.current = onTrialLimitReached;
   const [isImporting, setIsImporting] = useState(false);
   const [importStatus, setImportStatus] = useState<ImportStatusState | null>(null);
   const [importSuccessCount, setImportSuccessCount] = useState<number | null>(null);
@@ -143,6 +159,22 @@ export function useTrackImporter({
         setImportStatus(null);
         showImportError(emptyErrorLabel);
         return;
+      }
+
+      let rejectedForTrialCount = 0;
+      if (!isUnlockedRef.current) {
+        const remainingSlots = Math.max(0, trialRemainingRef.current);
+        if (remainingSlots <= 0) {
+          importRunningRef.current = false;
+          setIsImporting(false);
+          setImportStatus(null);
+          onTrialLimitReachedRef.current?.({ addedCount: 0, rejectedCount: audioFiles.length });
+          return;
+        }
+        if (audioFiles.length > remainingSlots) {
+          rejectedForTrialCount = audioFiles.length - remainingSlots;
+          audioFiles = audioFiles.slice(0, remainingSlots);
+        }
       }
 
       clearFeedbackTimers();
@@ -304,15 +336,18 @@ export function useTrackImporter({
 
               if (ctx && rawArrBuf && file.size <= MAX_UPFRONT_DECODE_BYTES) {
                 try {
-                  const decoded = await decodeAudioDataSafe(ctx, rawArrBuf.slice(0));
+                  const decodeBuf = rawArrBuf;
+                  rawArrBuf = null;
+                  const decoded = await decodeAudioDataSafe(ctx, decodeBuf);
                   duration = Number(decoded.duration.toFixed(2));
-                  const detected = detectBpmAndOffset(decoded);
+                  const detected = await detectBpmAndOffsetAsync(decoded);
                   bpm = detected.bpm;
                   beatOffset = detected.beatOffset;
                 } catch {
                   duration = await readAudioDurationFast(file);
                 }
               } else {
+                rawArrBuf = null;
                 duration = await readAudioDurationFast(file);
               }
 
@@ -341,12 +376,19 @@ export function useTrackImporter({
         await flushChunk();
 
         if (totalCreated > 0) {
+          onTrialImportedRef.current?.(totalCreated);
           onImportedFocusStudio();
           setImportSuccessCount(totalCreated);
           importSuccessTimerRef.current = window.setTimeout(() => {
             setImportSuccessCount(null);
             importSuccessTimerRef.current = null;
           }, 2800);
+          if (rejectedForTrialCount > 0) {
+            onTrialLimitReachedRef.current?.({
+              addedCount: totalCreated,
+              rejectedCount: rejectedForTrialCount,
+            });
+          }
         } else if (storageWriteFailures > 0) {
           showImportError(storageErrorLabel);
         } else {

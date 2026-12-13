@@ -186,9 +186,16 @@ function patchAppBuildGradle(appBuildGradlePath) {
     );
   }
 
+  if (!updated.includes('com.android.billingclient:billing') && /\bdependencies\s*\{/.test(updated)) {
+    updated = updated.replace(
+      /(\bdependencies\s*\{)/,
+      `$1\n    implementation 'com.android.billingclient:billing:7.1.1'`
+    );
+  }
+
   if (updated !== original) {
     fs.writeFileSync(appBuildGradlePath, updated, 'utf8');
-    console.log(`[gradle-patch] Configuracao de release/bundle atualizada em: ${path.relative(ROOT_DIR, appBuildGradlePath)}`);
+    console.log(`[gradle-patch] Configuracao de release/bundle e Play Billing atualizada em: ${path.relative(ROOT_DIR, appBuildGradlePath)}`);
   }
 }
 
@@ -205,9 +212,16 @@ function patchAndroidManifest(manifestPath) {
   const original = fs.readFileSync(manifestPath, 'utf8');
   let updated = original;
 
+  // Remove unnecessary broad media/storage permissions so Play Store does not flag READ_MEDIA_AUDIO/READ_EXTERNAL_STORAGE.
+  // File import uses the system File Picker (ACTION_GET_CONTENT) and WAV export uses MediaStore.Downloads / FileProvider (zero storage permissions needed).
+  updated = updated.replace(
+    /^\s*<uses-permission\b[^>]*android:name="android\.permission\.(?:READ_MEDIA_AUDIO|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE)"[^>]*\/>\s*\r?\n?/gm,
+    ''
+  );
+
   const declarationsToAdd = [
-    '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
-    '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+    '<uses-permission android:name="com.android.vending.BILLING" />',
+    '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
     '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
     '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />',
@@ -226,9 +240,10 @@ function patchAndroidManifest(manifestPath) {
     );
   }
 
-  // Harden <application> for Play Store tablets, foldables, Chromebooks, security, and Android 15 back handling
+  // Harden <application> for Play Store tablets, foldables, Chromebooks, security, backup safety, and Android 15 back handling
   updated = updated.replace(/<application\b[\s\S]*?>/, (appTag) => {
     let next = appTag;
+    next = upsertXmlAttribute(next, 'android:allowBackup', 'false');
     next = upsertXmlAttribute(next, 'android:hardwareAccelerated', 'true');
     next = upsertXmlAttribute(next, 'android:resizeableActivity', 'true');
     next = upsertXmlAttribute(next, 'android:supportsRtl', 'true');
@@ -325,16 +340,28 @@ function patchThemeAndLauncherXml() {
   const stylesPath = path.join(valuesDir, 'styles.xml');
   if (fs.existsSync(stylesPath)) {
     const original = fs.readFileSync(stylesPath, 'utf8');
-    let updated = original;
-    if (!updated.includes('android:windowBackground') && updated.includes('AppTheme.NoActionBarLaunch')) {
-      updated = updated.replace(
-        /(<style\s+name="AppTheme\.NoActionBarLaunch"[^>]*>)/,
-        '$1\n        <item name="android:windowBackground">@android:color/black</item>\n        <item name="android:statusBarColor">@android:color/black</item>\n        <item name="android:navigationBarColor">@android:color/black</item>'
-      );
+    let updated = original.replace(
+      /<item\s+name="android:background">@drawable\/splash<\/item>/g,
+      '<item name="android:background">@android:color/black</item>'
+    );
+    const blackItems =
+      '\n        <item name="android:windowBackground">@android:color/black</item>' +
+      '\n        <item name="android:colorBackground">@android:color/black</item>' +
+      '\n        <item name="android:statusBarColor">@android:color/black</item>' +
+      '\n        <item name="android:navigationBarColor">@android:color/black</item>';
+
+    for (const styleName of ['AppTheme', 'AppTheme.NoActionBar', 'AppTheme.NoActionBarLaunch']) {
+      const escaped = styleName.replace(/\./g, '\\.');
+      const styleBlockRe = new RegExp(`(<style\\s+name="${escaped}"[^>]*>)([\\s\\S]*?)(<\\/style>)`);
+      updated = updated.replace(styleBlockRe, (_full, openTag, body, closeTag) => {
+        if (body.includes('android:windowBackground')) return `${openTag}${body}${closeTag}`;
+        return `${openTag}${blackItems}${body}${closeTag}`;
+      });
     }
+
     if (updated !== original) {
       fs.writeFileSync(stylesPath, updated, 'utf8');
-      console.log('[gradle-patch] styles.xml atualizado com splash/barras em preto absoluto.');
+      console.log('[gradle-patch] styles.xml atualizado com splash/barras em preto absoluto (sem flash padrao).');
     }
   }
 }
@@ -429,6 +456,532 @@ function injectNativeAndroidBridge() {
     fs.mkdirSync(javaDir, { recursive: true });
   }
 
+  const billingManagerPath = path.join(javaDir, 'RiveraPlayBillingManager.java');
+  const billingManagerJava = `package com.riveravs.player;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.webkit.WebView;
+
+import com.android.billingclient.api.AcknowledgePurchaseParams;
+import com.android.billingclient.api.BillingClient;
+import com.android.billingclient.api.BillingClientStateListener;
+import com.android.billingclient.api.BillingFlowParams;
+import com.android.billingclient.api.BillingResult;
+import com.android.billingclient.api.PendingPurchasesParams;
+import com.android.billingclient.api.ProductDetails;
+import com.android.billingclient.api.Purchase;
+import com.android.billingclient.api.PurchasesUpdatedListener;
+import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryPurchasesParams;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
+    public static final String PRODUCT_ID = "desbloqueio_completo";
+
+    private static final String PREFS_NAME = "rivera_vs_billing_v1";
+    private static final String KEY_UNLOCKED = "is_unlocked";
+    private static final String KEY_PURCHASE_TOKEN = "purchase_token";
+    private static final String KEY_ORDER_ID = "order_id";
+    private static final String KEY_PURCHASE_TIME = "purchase_time";
+    private static final String KEY_FORMATTED_PRICE = "cached_formatted_price";
+    private static final String KEY_CURRENCY_CODE = "cached_currency_code";
+    private static final String KEY_PRICE_MICROS = "cached_price_micros";
+    private static final String KEY_TRIAL_COUNT = "trial_imported_count";
+
+    private final Activity activity;
+    private final SharedPreferences prefs;
+    private final Object lock = new Object();
+    private final List<Runnable> pendingConnectActions = new ArrayList<>();
+
+    private WebView attachedWebView;
+    private BillingClient billingClient;
+    private volatile ProductDetails cachedProductDetails;
+    private volatile boolean isConnecting = false;
+    private volatile boolean isReady = false;
+    private volatile boolean isPendingPurchase = false;
+    private volatile String lastStatusCode = "";
+    private volatile String lastAction = "";
+    private volatile boolean destroyed = false;
+
+    public RiveraPlayBillingManager(Activity activity) {
+        this.activity = activity;
+        this.prefs = activity.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        initBillingClient();
+    }
+
+    public void attachWebView(WebView webView) {
+        this.attachedWebView = webView;
+    }
+
+    private void initBillingClient() {
+        try {
+            PendingPurchasesParams pendingParams = PendingPurchasesParams.newBuilder()
+                .enableOneTimeProducts()
+                .build();
+            billingClient = BillingClient.newBuilder(activity.getApplicationContext())
+                .setListener(this)
+                .enablePendingPurchases(pendingParams)
+                .build();
+        } catch (Throwable ignored) {
+            billingClient = null;
+        }
+    }
+
+    public void startWarmup() {
+        if (destroyed || billingClient == null) return;
+        ensureConnected(() -> {
+            queryProductDetailsInternal(false);
+            queryPurchasesInternal(false);
+        }, false);
+    }
+
+    public void refreshFromWeb() {
+        lastAction = "refresh";
+        ensureConnected(() -> {
+            queryProductDetailsInternal(true);
+            queryPurchasesInternal(false);
+        }, true);
+    }
+
+    public void refreshOnResume() {
+        if (destroyed || billingClient == null) return;
+        ensureConnected(() -> {
+            queryProductDetailsInternal(false);
+            queryPurchasesInternal(false);
+        }, false);
+    }
+
+    public void launchUnlockPurchase() {
+        lastAction = "purchase";
+        lastStatusCode = "";
+        if (billingClient == null) {
+            emitState("purchase", "billing_unavailable");
+            return;
+        }
+
+        ensureConnected(() -> {
+            ProductDetails details = cachedProductDetails;
+            if (details != null) {
+                launchBillingFlowWithDetails(details);
+                return;
+            }
+
+            List<QueryProductDetailsParams.Product> productList = Collections.singletonList(
+                QueryProductDetailsParams.Product.newBuilder()
+                    .setProductId(PRODUCT_ID)
+                    .setProductType(BillingClient.ProductType.INAPP)
+                    .build()
+            );
+            QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+                .setProductList(productList)
+                .build();
+
+            billingClient.queryProductDetailsAsync(params, (billingResult, list) -> {
+                if (destroyed) return;
+                int code = billingResult.getResponseCode();
+                if (code != BillingClient.BillingResponseCode.OK) {
+                    emitState("purchase", mapBillingErrorCode(code));
+                    return;
+                }
+                if (list == null || list.isEmpty()) {
+                    emitState("purchase", "product_unavailable");
+                    return;
+                }
+                ProductDetails found = list.get(0);
+                cacheProductDetails(found);
+                launchBillingFlowWithDetails(found);
+            });
+        }, true);
+    }
+
+    public void restoreUnlockPurchase() {
+        lastAction = "restore";
+        lastStatusCode = "";
+        if (billingClient == null) {
+            emitState("restore", "billing_unavailable");
+            return;
+        }
+
+        ensureConnected(() -> {
+            queryProductDetailsInternal(false);
+            queryPurchasesInternal(true);
+        }, true);
+    }
+
+    public int getTrialImportedCount() {
+        return Math.max(0, prefs.getInt(KEY_TRIAL_COUNT, 0));
+    }
+
+    public int syncTrialImportedCount(int count) {
+        int clamped = Math.max(0, count);
+        int current = getTrialImportedCount();
+        int next = Math.max(current, clamped);
+        if (next != current) {
+            prefs.edit().putInt(KEY_TRIAL_COUNT, next).apply();
+        }
+        return next;
+    }
+
+    public String getBillingStateJson() {
+        JSONObject obj = new JSONObject();
+        try {
+            String cachedPrice = prefs.getString(KEY_FORMATTED_PRICE, "");
+            String cachedCurrency = prefs.getString(KEY_CURRENCY_CODE, "");
+            long cachedMicros = prefs.getLong(KEY_PRICE_MICROS, 0L);
+
+            obj.put("supported", billingClient != null);
+            obj.put("productId", PRODUCT_ID);
+            obj.put("unlocked", isUnlockedLocally());
+            obj.put("pending", isPendingPurchase);
+            obj.put("productAvailable", cachedProductDetails != null || (cachedPrice != null && !cachedPrice.isEmpty()));
+            obj.put("formattedPrice", cachedPrice == null ? "" : cachedPrice);
+            obj.put("priceCurrencyCode", cachedCurrency == null ? "" : cachedCurrency);
+            obj.put("priceAmountMicros", cachedMicros);
+            obj.put("statusCode", lastStatusCode == null ? "" : lastStatusCode);
+            obj.put("action", lastAction == null ? "" : lastAction);
+            obj.put("trialImportedCount", getTrialImportedCount());
+        } catch (Throwable ignored) {
+            return "{}";
+        }
+        return obj.toString();
+    }
+
+    public void destroy() {
+        destroyed = true;
+        synchronized (lock) {
+            pendingConnectActions.clear();
+            isConnecting = false;
+            isReady = false;
+        }
+        if (billingClient != null) {
+            try {
+                billingClient.endConnection();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private boolean isUnlockedLocally() {
+        return prefs.getBoolean(KEY_UNLOCKED, false);
+    }
+
+    private boolean isDeviceOnline() {
+        try {
+            ConnectivityManager cm =
+                (ConnectivityManager) activity.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            return caps != null && (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            );
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void ensureConnected(Runnable onConnected, boolean emitOnError) {
+        if (destroyed || billingClient == null) {
+            if (emitOnError) emitState(lastAction, "billing_unavailable");
+            return;
+        }
+
+        if (isReady && billingClient.isReady()) {
+            onConnected.run();
+            return;
+        }
+
+        boolean shouldStart = false;
+        synchronized (lock) {
+            if (isReady && billingClient.isReady()) {
+                onConnected.run();
+                return;
+            }
+            pendingConnectActions.add(onConnected);
+            if (!isConnecting) {
+                isConnecting = true;
+                shouldStart = true;
+            }
+        }
+
+        if (!shouldStart) return;
+
+        try {
+            billingClient.startConnection(new BillingClientStateListener() {
+                @Override
+                public void onBillingSetupFinished(BillingResult billingResult) {
+                    List<Runnable> actions;
+                    synchronized (lock) {
+                        isConnecting = false;
+                        isReady = billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK;
+                        actions = new ArrayList<>(pendingConnectActions);
+                        pendingConnectActions.clear();
+                    }
+
+                    if (destroyed) return;
+
+                    if (isReady) {
+                        for (Runnable r : actions) {
+                            try {
+                                r.run();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } else if (emitOnError) {
+                        emitState(lastAction, mapBillingErrorCode(billingResult.getResponseCode()));
+                    }
+                }
+
+                @Override
+                public void onBillingServiceDisconnected() {
+                    synchronized (lock) {
+                        isReady = false;
+                        isConnecting = false;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            synchronized (lock) {
+                isConnecting = false;
+                isReady = false;
+                pendingConnectActions.clear();
+            }
+            if (emitOnError) emitState(lastAction, "billing_unavailable");
+        }
+    }
+
+    private void cacheProductDetails(ProductDetails details) {
+        if (details == null) return;
+        cachedProductDetails = details;
+        ProductDetails.OneTimePurchaseOfferDetails offer = details.getOneTimePurchaseOfferDetails();
+        if (offer != null) {
+            prefs.edit()
+                .putString(KEY_FORMATTED_PRICE, offer.getFormattedPrice())
+                .putString(KEY_CURRENCY_CODE, offer.getPriceCurrencyCode())
+                .putLong(KEY_PRICE_MICROS, offer.getPriceAmountMicros())
+                .apply();
+        }
+    }
+
+    private void queryProductDetailsInternal(boolean emitAfter) {
+        if (destroyed || billingClient == null) return;
+        List<QueryProductDetailsParams.Product> productList = Collections.singletonList(
+            QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(PRODUCT_ID)
+                .setProductType(BillingClient.ProductType.INAPP)
+                .build()
+        );
+        QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
+            .setProductList(productList)
+            .build();
+
+        billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+            if (destroyed) return;
+            if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK &&
+                productDetailsList != null && !productDetailsList.isEmpty()) {
+                cacheProductDetails(productDetailsList.get(0));
+                if (emitAfter) {
+                    emitState("refresh", "product_loaded");
+                } else {
+                    emitState("", "");
+                }
+            } else if (emitAfter) {
+                emitState(
+                    "refresh",
+                    billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK
+                        ? "product_unavailable"
+                        : mapBillingErrorCode(billingResult.getResponseCode())
+                );
+            }
+        });
+    }
+
+    private void launchBillingFlowWithDetails(ProductDetails details) {
+        activity.runOnUiThread(() -> {
+            if (destroyed || billingClient == null || details == null) return;
+            try {
+                BillingFlowParams.ProductDetailsParams pdParams =
+                    BillingFlowParams.ProductDetailsParams.newBuilder()
+                        .setProductDetails(details)
+                        .build();
+                BillingFlowParams flowParams = BillingFlowParams.newBuilder()
+                    .setProductDetailsParamsList(Collections.singletonList(pdParams))
+                    .build();
+                BillingResult result = billingClient.launchBillingFlow(activity, flowParams);
+                int code = result.getResponseCode();
+                if (code == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
+                    emitState("purchase", "already_owned");
+                    queryPurchasesInternal(true);
+                } else if (code != BillingClient.BillingResponseCode.OK) {
+                    emitState("purchase", mapBillingErrorCode(code));
+                }
+            } catch (Throwable ignored) {
+                emitState("purchase", "error");
+            }
+        });
+    }
+
+    @Override
+    public void onPurchasesUpdated(BillingResult billingResult, List<Purchase> purchases) {
+        if (destroyed) return;
+        int code = billingResult.getResponseCode();
+        if (code == BillingClient.BillingResponseCode.OK && purchases != null) {
+            processPurchasesList(purchases, "purchase", false);
+        } else if (code == BillingClient.BillingResponseCode.USER_CANCELED) {
+            emitState("purchase", "canceled");
+        } else if (code == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
+            emitState("purchase", "already_owned");
+            queryPurchasesInternal(true);
+        } else {
+            emitState("purchase", mapBillingErrorCode(code));
+        }
+    }
+
+    private void queryPurchasesInternal(boolean userInitiatedRestore) {
+        if (destroyed || billingClient == null) return;
+        QueryPurchasesParams params = QueryPurchasesParams.newBuilder()
+            .setProductType(BillingClient.ProductType.INAPP)
+            .build();
+
+        billingClient.queryPurchasesAsync(params, (billingResult, purchasesList) -> {
+            if (destroyed) return;
+            int code = billingResult.getResponseCode();
+            if (code != BillingClient.BillingResponseCode.OK) {
+                // Critical: never revoke local offline unlock on temporary billing errors
+                if (userInitiatedRestore) {
+                    emitState("restore", mapBillingErrorCode(code));
+                }
+                return;
+            }
+            processPurchasesList(purchasesList, userInitiatedRestore ? "restore" : "verify", userInitiatedRestore);
+        });
+    }
+
+    private void processPurchasesList(List<Purchase> purchases, String action, boolean userInitiatedRestore) {
+        Purchase matchedPurchased = null;
+        Purchase matchedPending = null;
+
+        if (purchases != null) {
+            for (Purchase p : purchases) {
+                if (p == null || p.getProducts() == null || !p.getProducts().contains(PRODUCT_ID)) {
+                    continue;
+                }
+                if (p.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
+                    matchedPurchased = p;
+                    break;
+                } else if (p.getPurchaseState() == Purchase.PurchaseState.PENDING) {
+                    matchedPending = p;
+                }
+            }
+        }
+
+        if (matchedPurchased != null) {
+            isPendingPurchase = false;
+            final Purchase verifiedPurchase = matchedPurchased;
+            if (verifiedPurchase.isAcknowledged()) {
+                persistUnlockedPurchase(verifiedPurchase);
+                emitState(action, "restore".equals(action) ? "restored" : "purchased");
+            } else if (billingClient != null) {
+                AcknowledgePurchaseParams ackParams = AcknowledgePurchaseParams.newBuilder()
+                    .setPurchaseToken(verifiedPurchase.getPurchaseToken())
+                    .build();
+                billingClient.acknowledgePurchase(ackParams, ackResult -> {
+                    if (destroyed) return;
+                    if (ackResult.getResponseCode() == BillingClient.BillingResponseCode.OK) {
+                        persistUnlockedPurchase(verifiedPurchase);
+                        emitState(action, "restore".equals(action) ? "restored" : "purchased");
+                    } else {
+                        emitState(action, mapBillingErrorCode(ackResult.getResponseCode()));
+                    }
+                });
+            }
+            return;
+        }
+
+        if (matchedPending != null) {
+            isPendingPurchase = true;
+            emitState(action, "pending");
+            return;
+        }
+
+        isPendingPurchase = false;
+        // Never revoke an existing offline-verified unlock unless Play Store definitively confirms online that it was refunded/revoked
+        if (isUnlockedLocally() && "verify".equals(action) && isDeviceOnline()) {
+            // Keep existing local entitlement untouched unless Play explicitly invalidated while online
+            // Note: userInitiatedRestore can inform if no purchase exists on the active Google account
+        }
+
+        if (userInitiatedRestore) {
+            emitState("restore", "not_found");
+        } else {
+            emitState(action, "");
+        }
+    }
+
+    private void persistUnlockedPurchase(Purchase purchase) {
+        prefs.edit()
+            .putBoolean(KEY_UNLOCKED, true)
+            .putString(KEY_PURCHASE_TOKEN, purchase.getPurchaseToken())
+            .putString(KEY_ORDER_ID, purchase.getOrderId() == null ? "" : purchase.getOrderId())
+            .putLong(KEY_PURCHASE_TIME, purchase.getPurchaseTime())
+            .apply();
+    }
+
+    private String mapBillingErrorCode(int code) {
+        switch (code) {
+            case BillingClient.BillingResponseCode.USER_CANCELED:
+                return "canceled";
+            case BillingClient.BillingResponseCode.ITEM_UNAVAILABLE:
+                return "product_unavailable";
+            case BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED:
+                return "already_owned";
+            case BillingClient.BillingResponseCode.BILLING_UNAVAILABLE:
+            case BillingClient.BillingResponseCode.FEATURE_NOT_SUPPORTED:
+                return "billing_unavailable";
+            case BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE:
+            case BillingClient.BillingResponseCode.SERVICE_DISCONNECTED:
+            case BillingClient.BillingResponseCode.SERVICE_TIMEOUT:
+            case BillingClient.BillingResponseCode.NETWORK_ERROR:
+                return "connection_error";
+            default:
+                return "error";
+        }
+    }
+
+    private void emitState(String action, String statusCode) {
+        this.lastAction = action == null ? "" : action;
+        this.lastStatusCode = statusCode == null ? "" : statusCode;
+        final WebView webView = attachedWebView;
+        if (webView == null || destroyed) return;
+        final String payload = getBillingStateJson();
+        webView.post(() -> {
+            if (destroyed) return;
+            try {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('rivera-billing-update', { detail: " + payload + " }));",
+                    null
+                );
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+}
+`;
+  fs.writeFileSync(billingManagerPath, billingManagerJava, 'utf8');
+
   const bridgePath = path.join(javaDir, 'RiveraAndroidBridge.java');
   const bridgeJava = `package com.riveravs.player;
 
@@ -448,14 +1001,22 @@ import android.webkit.JavascriptInterface;
 import androidx.core.content.FileProvider;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class RiveraAndroidBridge {
     private final Activity activity;
+    private final RiveraPlayBillingManager billingManager;
+    private final Map<String, File> pendingExports = new ConcurrentHashMap<>();
 
-    public RiveraAndroidBridge(Activity activity) {
+    public RiveraAndroidBridge(Activity activity, RiveraPlayBillingManager billingManager) {
         this.activity = activity;
+        this.billingManager = billingManager;
     }
 
     private String sanitizeWavFileName(String rawName) {
@@ -470,28 +1031,17 @@ public class RiveraAndroidBridge {
         return base;
     }
 
-    @JavascriptInterface
-    public void setKeepScreenOn(final boolean enabled) {
-        activity.runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (enabled) {
-                    activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                } else {
-                    activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                }
-            }
-        });
+    private void copyStream(InputStream in, OutputStream out) throws Exception {
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        out.flush();
     }
 
-    @JavascriptInterface
-    public boolean saveWavFile(String base64Data, String fileName) {
-        if (base64Data == null || base64Data.isEmpty()) return false;
-        String safeName = sanitizeWavFileName(fileName);
-
+    private boolean saveTempFileToDownloads(File sourceFile, String safeName) {
         try {
-            byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ContentResolver resolver = activity.getContentResolver();
                 ContentValues values = new ContentValues();
@@ -506,10 +1056,10 @@ public class RiveraAndroidBridge {
                 Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (uri == null) return false;
 
-                try (OutputStream out = resolver.openOutputStream(uri)) {
+                try (InputStream in = new FileInputStream(sourceFile);
+                     OutputStream out = resolver.openOutputStream(uri)) {
                     if (out == null) return false;
-                    out.write(bytes);
-                    out.flush();
+                    copyStream(in, out);
                 }
 
                 values.clear();
@@ -526,9 +1076,9 @@ public class RiveraAndroidBridge {
                 return false;
             }
             File outFile = new File(dir, safeName);
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                fos.write(bytes);
-                fos.flush();
+            try (InputStream in = new FileInputStream(sourceFile);
+                 FileOutputStream fos = new FileOutputStream(outFile)) {
+                copyStream(in, fos);
             }
             MediaScannerConnection.scanFile(
                 activity,
@@ -542,23 +1092,8 @@ public class RiveraAndroidBridge {
         }
     }
 
-    @JavascriptInterface
-    public boolean shareWavFile(String base64Data, String fileName) {
-        if (base64Data == null || base64Data.isEmpty()) return false;
-        String safeName = sanitizeWavFileName(fileName);
-
+    private boolean shareFileFromCache(File outFile, String safeName) {
         try {
-            byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-            File exportDir = new File(activity.getCacheDir(), "exports");
-            if (!exportDir.exists() && !exportDir.mkdirs()) {
-                return false;
-            }
-            File outFile = new File(exportDir, safeName);
-            try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                fos.write(bytes);
-                fos.flush();
-            }
-
             Uri uri = FileProvider.getUriForFile(
                 activity,
                 activity.getPackageName() + ".fileprovider",
@@ -579,6 +1114,167 @@ public class RiveraAndroidBridge {
             return false;
         }
     }
+
+    @JavascriptInterface
+    public void setKeepScreenOn(final boolean enabled) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (enabled) {
+                    activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void exitApp() {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                activity.finish();
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public String beginExportSession(String fileName) {
+        try {
+            String safeName = sanitizeWavFileName(fileName);
+            File exportDir = new File(activity.getCacheDir(), "exports");
+            if (!exportDir.exists() && !exportDir.mkdirs()) {
+                return "";
+            }
+            String sessionId = UUID.randomUUID().toString();
+            File tempFile = new File(exportDir, sessionId + "_" + safeName);
+            if (tempFile.exists() && !tempFile.delete()) {
+                return "";
+            }
+            if (!tempFile.createNewFile()) {
+                return "";
+            }
+            pendingExports.put(sessionId, tempFile);
+            return sessionId;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    @JavascriptInterface
+    public boolean appendExportChunk(String sessionId, String base64Chunk) {
+        if (sessionId == null || base64Chunk == null) return false;
+        File tempFile = pendingExports.get(sessionId);
+        if (tempFile == null) return false;
+        try {
+            byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+            try (FileOutputStream fos = new FileOutputStream(tempFile, true)) {
+                fos.write(bytes);
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @JavascriptInterface
+    public boolean commitExportSave(String sessionId, String fileName) {
+        if (sessionId == null) return false;
+        File tempFile = pendingExports.remove(sessionId);
+        if (tempFile == null || !tempFile.exists()) return false;
+        try {
+            String safeName = sanitizeWavFileName(fileName);
+            return saveTempFileToDownloads(tempFile, safeName);
+        } finally {
+            tempFile.delete();
+        }
+    }
+
+    @JavascriptInterface
+    public boolean commitExportShare(String sessionId, String fileName) {
+        if (sessionId == null) return false;
+        File tempFile = pendingExports.remove(sessionId);
+        if (tempFile == null || !tempFile.exists()) return false;
+        String safeName = sanitizeWavFileName(fileName);
+        File finalFile = new File(tempFile.getParentFile(), safeName);
+        if (finalFile.exists()) {
+            finalFile.delete();
+        }
+        File targetFile = tempFile.renameTo(finalFile) ? finalFile : tempFile;
+        return shareFileFromCache(targetFile, safeName);
+    }
+
+    @JavascriptInterface
+    public void cancelExportSession(String sessionId) {
+        if (sessionId == null) return;
+        File tempFile = pendingExports.remove(sessionId);
+        if (tempFile != null && tempFile.exists()) {
+            tempFile.delete();
+        }
+    }
+
+    @JavascriptInterface
+    public boolean saveWavFile(String base64Data, String fileName) {
+        if (base64Data == null || base64Data.isEmpty()) return false;
+        String safeName = sanitizeWavFileName(fileName);
+        String sessionId = beginExportSession(safeName);
+        if (sessionId.isEmpty()) return false;
+        if (!appendExportChunk(sessionId, base64Data)) {
+            cancelExportSession(sessionId);
+            return false;
+        }
+        return commitExportSave(sessionId, safeName);
+    }
+
+    @JavascriptInterface
+    public boolean shareWavFile(String base64Data, String fileName) {
+        if (base64Data == null || base64Data.isEmpty()) return false;
+        String safeName = sanitizeWavFileName(fileName);
+        String sessionId = beginExportSession(safeName);
+        if (sessionId.isEmpty()) return false;
+        if (!appendExportChunk(sessionId, base64Data)) {
+            cancelExportSession(sessionId);
+            return false;
+        }
+        return commitExportShare(sessionId, safeName);
+    }
+
+    @JavascriptInterface
+    public String getBillingStateJson() {
+        return billingManager != null ? billingManager.getBillingStateJson() : "{}";
+    }
+
+    @JavascriptInterface
+    public void refreshBillingState() {
+        if (billingManager != null) {
+            billingManager.refreshFromWeb();
+        }
+    }
+
+    @JavascriptInterface
+    public void launchUnlockPurchase() {
+        if (billingManager != null) {
+            billingManager.launchUnlockPurchase();
+        }
+    }
+
+    @JavascriptInterface
+    public void restoreUnlockPurchase() {
+        if (billingManager != null) {
+            billingManager.restoreUnlockPurchase();
+        }
+    }
+
+    @JavascriptInterface
+    public int getTrialImportedCount() {
+        return billingManager != null ? billingManager.getTrialImportedCount() : 0;
+    }
+
+    @JavascriptInterface
+    public int syncTrialImportedCount(int count) {
+        return billingManager != null ? billingManager.syncTrialImportedCount(count) : Math.max(0, count);
+    }
 }
 `;
   fs.writeFileSync(bridgePath, bridgeJava, 'utf8');
@@ -591,6 +1287,7 @@ import android.media.AudioManager;
 import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 
@@ -603,11 +1300,15 @@ import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     private boolean riveraBridgeAttached = false;
+    private boolean hasPausedOnce = false;
+    private RiveraPlayBillingManager billingManager;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        billingManager = new RiveraPlayBillingManager(this);
+        billingManager.startWarmup();
         configureSystemBarsAndInsets();
         attachRiveraBridge();
     }
@@ -616,6 +1317,59 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         attachRiveraBridge();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        attachRiveraBridge();
+        if (billingManager != null) {
+            billingManager.refreshOnResume();
+        }
+        if (hasPausedOnce) {
+            hasPausedOnce = false;
+            dispatchAudioLifecycleEvent("rivera-native-resume", true);
+        }
+    }
+
+    @Override
+    public void onPause() {
+        hasPausedOnce = true;
+        dispatchAudioLifecycleEvent("rivera-native-pause", false);
+        super.onPause();
+    }
+
+    @Override
+    public void onDestroy() {
+        Window window = getWindow();
+        if (window != null) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+        if (billingManager != null) {
+            billingManager.destroy();
+            billingManager = null;
+        }
+        super.onDestroy();
+    }
+
+    private void dispatchAudioLifecycleEvent(final String eventName, boolean deferToPost) {
+        if (getBridge() == null) return;
+        final WebView webView = getBridge().getWebView();
+        if (webView == null) return;
+        final String script = "window.dispatchEvent(new CustomEvent('" + eventName + "'));";
+        if (deferToPost) {
+            webView.post(() -> {
+                try {
+                    webView.evaluateJavascript(script, null);
+                } catch (Throwable ignored) {
+                }
+            });
+        } else {
+            try {
+                webView.evaluateJavascript(script, null);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void configureSystemBarsAndInsets() {
@@ -646,15 +1400,38 @@ public class MainActivity extends BridgeActivity {
         WebView webView = getBridge().getWebView();
         if (webView == null) return;
 
+        if (billingManager != null) {
+            billingManager.attachWebView(webView);
+        }
+
         WebSettings settings = webView.getSettings();
         settings.setMediaPlaybackRequiresUserGesture(false);
-        webView.addJavascriptInterface(new RiveraAndroidBridge(this), "RiveraAndroidBridge");
+        webView.addJavascriptInterface(new RiveraAndroidBridge(this, billingManager), "RiveraAndroidBridge");
         riveraBridgeAttached = true;
     }
 }
 `;
   fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf8');
-  console.log('[gradle-patch] RiveraAndroidBridge e MainActivity configurados (STREAM_MUSIC, KeepScreenOn, WAV Export/Share, Safe Insets).');
+
+  const proguardPath = path.join(ANDROID_DIR, 'app', 'proguard-rules.pro');
+  const proguardKeep = `
+# Rivera V/S Player WebView JavaScript Bridge & Play Billing
+-keepattributes JavascriptInterface
+-keepclassmembers class com.riveravs.player.RiveraAndroidBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.riveravs.player.RiveraPlayBillingManager { *; }
+`;
+  if (fs.existsSync(proguardPath)) {
+    const existingPro = fs.readFileSync(proguardPath, 'utf8');
+    if (!existingPro.includes('RiveraPlayBillingManager')) {
+      fs.writeFileSync(proguardPath, `${existingPro.trimEnd()}\n${proguardKeep}`, 'utf8');
+    }
+  } else {
+    fs.writeFileSync(proguardPath, proguardKeep.trimStart(), 'utf8');
+  }
+
+  console.log('[gradle-patch] RiveraAndroidBridge, RiveraPlayBillingManager, MainActivity e proguard-rules configurados para Play Store.');
 }
 
 function main() {

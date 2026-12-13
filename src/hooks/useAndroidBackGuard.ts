@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { exitNativeAndroidApp } from '../utils/nativeBridge';
 
 interface UseAndroidBackGuardOptions {
   isAtRoot: boolean;
@@ -6,10 +7,12 @@ interface UseAndroidBackGuardOptions {
   hasPendingDelete: boolean;
   hasReadyExport: boolean;
   showUploadModal: boolean;
+  hasUnlockModal?: boolean;
   onCloseRename: () => void;
   onCloseDelete: () => void;
   onCloseReadyExport: () => void;
   onCloseUploadModal: () => void;
+  onCloseUnlockModal?: () => void;
   onReturnToRoot: () => void;
 }
 
@@ -19,10 +22,12 @@ export function useAndroidBackGuard({
   hasPendingDelete,
   hasReadyExport,
   showUploadModal,
+  hasUnlockModal = false,
   onCloseRename,
   onCloseDelete,
   onCloseReadyExport,
   onCloseUploadModal,
+  onCloseUnlockModal,
   onReturnToRoot,
 }: UseAndroidBackGuardOptions) {
   const [showExitNotice, setShowExitNotice] = useState(false);
@@ -36,10 +41,12 @@ export function useAndroidBackGuard({
     hasPendingDelete,
     hasReadyExport,
     showUploadModal,
+    hasUnlockModal,
     onCloseRename,
     onCloseDelete,
     onCloseReadyExport,
     onCloseUploadModal,
+    onCloseUnlockModal,
     onReturnToRoot,
   });
   stateRef.current = {
@@ -48,10 +55,12 @@ export function useAndroidBackGuard({
     hasPendingDelete,
     hasReadyExport,
     showUploadModal,
+    hasUnlockModal,
     onCloseRename,
     onCloseDelete,
     onCloseReadyExport,
     onCloseUploadModal,
+    onCloseUnlockModal,
     onReturnToRoot,
   };
 
@@ -94,6 +103,11 @@ export function useAndroidBackGuard({
 
     const onPopState = () => {
       const curr = stateRef.current;
+      if (curr.hasUnlockModal && curr.onCloseUnlockModal) {
+        curr.onCloseUnlockModal();
+        ensureHistoryGuard();
+        return;
+      }
       if (curr.hasPendingRename) {
         curr.onCloseRename();
         ensureHistoryGuard();
@@ -123,6 +137,7 @@ export function useAndroidBackGuard({
 
       if (Date.now() < exitArmedUntilRef.current) {
         clearExitPrompt();
+        exitNativeAndroidApp();
         return;
       }
 
@@ -155,7 +170,7 @@ export function useAndroidBackGuard({
   }, [clearExitPrompt, ensureHistoryGuard]);
 
   useEffect(() => {
-    if (showUploadModal || hasPendingDelete || hasPendingRename || hasReadyExport) {
+    if (showUploadModal || hasPendingDelete || hasPendingRename || hasReadyExport || hasUnlockModal) {
       clearExitPrompt();
       ensureHistoryGuard();
     }
@@ -165,6 +180,7 @@ export function useAndroidBackGuard({
     hasPendingDelete,
     hasPendingRename,
     hasReadyExport,
+    hasUnlockModal,
     showUploadModal,
   ]);
 

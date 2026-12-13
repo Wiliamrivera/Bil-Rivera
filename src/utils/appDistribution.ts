@@ -1,6 +1,7 @@
 const DISTRIBUTION_URL_STORAGE_KEY = 'rivera_app_distribution_url_v1';
 const LEGACY_RELEASES_STORAGE_KEY = 'rivera_promo_releases_url_v1';
 const ANDROID_APK_FILENAME = 'RiveraVSPlayer-Android.apk';
+const ANDROID_AAB_FILENAME = 'RiveraVSPlayer-Android.aab';
 
 export type DistributionTargetKind =
   | 'github-releases'
@@ -11,6 +12,7 @@ export interface ParsedDistributionTarget {
   rawInput: string;
   normalizedUrl: string;
   androidDirectUrl: string;
+  androidAabUrl: string;
   releasesPageUrl: string;
   promoSiteUrl: string;
   kind: DistributionTargetKind;
@@ -96,6 +98,7 @@ export function parseDistributionTarget(rawUrl: string): ParsedDistributionTarge
             rawInput: rawUrl,
             normalizedUrl,
             androidDirectUrl: normalizedUrl,
+            androidAabUrl: `${baseRepo}/releases/latest/download/${ANDROID_AAB_FILENAME}`,
             releasesPageUrl: `${baseRepo}/releases/latest`,
             promoSiteUrl: '',
             kind: 'direct-apk-or-store',
@@ -115,6 +118,9 @@ export function parseDistributionTarget(rawUrl: string): ParsedDistributionTarge
           androidDirectUrl: tag
             ? `${baseRepo}/releases/download/${encodeURIComponent(tag)}/${ANDROID_APK_FILENAME}`
             : `${baseRepo}/releases/latest/download/${ANDROID_APK_FILENAME}`,
+          androidAabUrl: tag
+            ? `${baseRepo}/releases/download/${encodeURIComponent(tag)}/${ANDROID_AAB_FILENAME}`
+            : `${baseRepo}/releases/latest/download/${ANDROID_AAB_FILENAME}`,
           releasesPageUrl: tag
             ? `${baseRepo}/releases/tag/${encodeURIComponent(tag)}`
             : `${baseRepo}/releases/latest`,
@@ -133,6 +139,7 @@ export function parseDistributionTarget(rawUrl: string): ParsedDistributionTarge
         rawInput: rawUrl,
         normalizedUrl,
         androidDirectUrl: normalizedUrl,
+        androidAabUrl: '',
         releasesPageUrl: normalizedUrl,
         promoSiteUrl: '',
         kind: 'direct-apk-or-store',
@@ -142,17 +149,23 @@ export function parseDistributionTarget(rawUrl: string): ParsedDistributionTarge
 
     // Custom hosted web/PWA app domain (Vercel, Netlify, Firebase, custom domain, etc.)
     const baseOrigin = parsed.origin;
-    const isSiteHtml = /\/site\.html$/i.test(cleanPath);
-    const appEntryUrl = isSiteHtml
-      ? `${baseOrigin}/?install=1`
-      : parsed.searchParams.has('install')
-        ? parsed.toString()
-        : `${baseOrigin}${cleanPath || ''}/?install=1`;
+    const isHtmlFile = /\.html?$/i.test(cleanPath);
+    let appEntryUrl: string;
+    if (isHtmlFile) {
+      appEntryUrl = `${baseOrigin}/?install=1`;
+    } else {
+      const nextUrl = new URL(parsed.toString());
+      if (!nextUrl.searchParams.has('install')) {
+        nextUrl.searchParams.set('install', '1');
+      }
+      appEntryUrl = nextUrl.toString();
+    }
 
     return {
       rawInput: rawUrl,
       normalizedUrl,
       androidDirectUrl: appEntryUrl,
+      androidAabUrl: '',
       releasesPageUrl: normalizedUrl,
       promoSiteUrl: `${baseOrigin}/site.html`,
       kind: 'custom-web-host',
@@ -250,6 +263,7 @@ export function getPublicAppOrigin(): string {
 
 export interface ResolvedDistributionLinks {
   androidInstallUrl: string;
+  androidAabUrl: string;
   isDirectApkLink: boolean;
   releasesPageUrl: string;
   promoSiteUrl: string;
@@ -275,6 +289,8 @@ export function resolveAppDistributionLinks(overrideSavedUrl?: string): Resolved
     primaryTarget?.androidDirectUrl ||
     (publicOrigin ? `${publicOrigin}/?install=1` : '');
 
+  const androidAabUrl = primaryTarget?.androidAabUrl || parsedApk?.androidAabUrl || '';
+
   const isDirectApkLink = Boolean(
     parsedApk?.isDirectApk ||
       primaryTarget?.isDirectApk ||
@@ -294,6 +310,7 @@ export function resolveAppDistributionLinks(overrideSavedUrl?: string): Resolved
 
   return {
     androidInstallUrl,
+    androidAabUrl,
     isDirectApkLink,
     releasesPageUrl,
     promoSiteUrl,

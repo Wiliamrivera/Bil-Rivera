@@ -233,6 +233,7 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
   ({ t, ready }) => {
     const {
       isAndroid,
+      isIOS,
       isAndroidWebView,
       isInstalled,
       isInstallable,
@@ -245,15 +246,15 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
     const [promptWaitDone, setPromptWaitDone] = useState(false);
 
     const shouldShow =
-      ready && isAndroid && !isInstalled && !inIframe && !isRunningInsideNativeShell() && hasInstallParam;
+      ready && !isInstalled && !inIframe && !isRunningInsideNativeShell() && hasInstallParam;
 
     useEffect(() => {
-      if (!shouldShow || isInstallable || isAndroidWebView) return;
+      if (!shouldShow || isInstallable || isAndroidWebView || isIOS) return;
       const timer = window.setTimeout(() => {
         setPromptWaitDone(true);
       }, 1700);
       return () => window.clearTimeout(timer);
-    }, [shouldShow, isInstallable, isAndroidWebView]);
+    }, [shouldShow, isInstallable, isAndroidWebView, isIOS]);
 
     if (!shouldShow) {
       return null;
@@ -290,7 +291,7 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
                   {t.pwa.shareAppTitle}
                 </h3>
                 <p className="text-xs text-slate-600 dark:text-zinc-400 leading-snug mt-0.5">
-                  {t.pwa.directSheetSubtitle}
+                  {isAndroid ? t.pwa.directSheetSubtitle : t.pwa.directSheetSubtitleGeneric}
                 </p>
               </div>
             </div>
@@ -317,6 +318,12 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
                 <span>{t.pwa.openInChrome}</span>
               </a>
             </div>
+          ) : isIOS ? (
+            <div className="text-xs text-slate-700 dark:text-zinc-300 flex flex-col gap-2 leading-relaxed">
+              <p>{t.pwa.iosStep1}</p>
+              <p>{t.pwa.iosStep2}</p>
+              <p>{t.pwa.iosStep3}</p>
+            </div>
           ) : isInstallable ? (
             <button
               type="button"
@@ -333,7 +340,7 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
             </div>
           ) : (
             <div className="flex flex-col gap-3">
-              {chromeIntentUrl && (
+              {isAndroid && chromeIntentUrl && (
                 <a
                   href={chromeIntentUrl}
                   className="min-h-[46px] w-full px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[var(--accent-fg)] text-sm font-bold flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
@@ -343,7 +350,7 @@ export const AndroidDirectInstallerSheet: React.FC<AndroidDirectInstallerSheetPr
                 </a>
               )}
               <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
-                {t.pwa.androidFallbackNote}
+                {isAndroid ? t.pwa.androidFallbackNote : t.pwa.desktopFallbackNote}
               </p>
             </div>
           )}

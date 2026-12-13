@@ -131,6 +131,10 @@ interface UploadTracksModalProps {
   t: TranslationDict;
   existingTitles: string[];
   isImporting: boolean;
+  isUnlocked?: boolean;
+  trialRemaining?: number;
+  trialLimit?: number;
+  onRequestUnlock?: () => void;
   onRequestOpen?: () => void;
   onClose: () => void;
   onPreparingImport?: (count?: number) => void;
@@ -145,6 +149,10 @@ export const UploadTracksModal = memo(forwardRef<UploadTracksModalHandle, Upload
       t,
       existingTitles,
       isImporting,
+      isUnlocked = true,
+      trialRemaining = 0,
+      trialLimit = 5,
+      onRequestUnlock,
       onRequestOpen,
       onClose,
       onPreparingImport,
@@ -189,10 +197,10 @@ export const UploadTracksModal = memo(forwardRef<UploadTracksModalHandle, Upload
       'showOpenFilePicker' in window &&
       isTopLevelWindow;
     const supportsWebkitDirectory = useMemo(() => {
-      if (typeof document === 'undefined' || isIOS) return false;
+      if (typeof document === 'undefined' || isIOS || (isAndroid && isNativeShell)) return false;
       const input = document.createElement('input');
       return 'webkitdirectory' in input;
-    }, [isIOS]);
+    }, [isAndroid, isIOS, isNativeShell]);
 
     const existingTitleSet = useMemo(
       () => new Set(existingTitles.map((title) => title.trim().toLowerCase())),
@@ -621,6 +629,28 @@ export const UploadTracksModal = memo(forwardRef<UploadTracksModalHandle, Upload
               </button>
             </div>
 
+            {!isUnlocked && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-400 pb-2 border-b border-[var(--surface-border-subtle)] shrink-0">
+                <span className="tabular-nums">
+                  {t.freemium.trialModalHint
+                    .replace('{remaining}', String(Math.max(0, trialRemaining)))
+                    .replace('{total}', String(trialLimit))}
+                </span>
+                {onRequestUnlock && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onRequestUnlock();
+                    }}
+                    className="font-semibold text-amber-700 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {t.freemium.unlockLinkLabel}
+                  </button>
+                )}
+              </div>
+            )}
+
             {errorMessage && (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-200 leading-relaxed shrink-0">
                 {errorMessage}
@@ -772,7 +802,7 @@ export const UploadTracksModal = memo(forwardRef<UploadTracksModalHandle, Upload
                           openVirtualNode(dir.virtualNode, [...virtualStack, dir.virtualNode]);
                         }
                       }}
-                      className="w-full min-h-[48px] px-3 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-control)] cursor-pointer shrink-0"
+                      className="perf-list-row w-full min-h-[48px] px-3 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-control)] cursor-pointer shrink-0"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/25 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
@@ -796,7 +826,7 @@ export const UploadTracksModal = memo(forwardRef<UploadTracksModalHandle, Upload
                         key={`${file.name}-${file.size}-${idx}`}
                         type="button"
                         onClick={() => toggleIndex(idx)}
-                        className={`w-full min-h-[50px] px-3 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer shrink-0 ${
+                        className={`perf-list-row w-full min-h-[50px] px-3 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer shrink-0 ${
                           checked ? 'bg-amber-500/10 hover:bg-amber-500/15' : 'hover:bg-[var(--surface-control)]/70'
                         }`}
                       >

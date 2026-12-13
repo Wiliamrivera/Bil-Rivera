@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -11,13 +11,16 @@ import {
   Upload,
 } from 'lucide-react';
 import { formatTimecode } from './audio/audioUtils';
-import { synthesizeDemoWavBlobAsync } from './audio/demoTracks';
+import {
+  createInitialDemoTracks,
+  createInitialSetlists,
+  synthesizeDemoWavBlobAsync,
+} from './audio/demoTracks';
 import { AppHeader, AppTab, MAIN_TAB_ORDER } from './components/AppHeader';
 import { LiveControlsPanel } from './components/LiveControlsPanel';
 import { PlaylistSelectorDropdown } from './components/PlaylistSelectorDropdown';
 import { PlaylistTrackDropdown } from './components/PlaylistTrackDropdown';
 import { PlaylistTracksView } from './components/PlaylistTracksView';
-import { PromoWebsiteView } from './components/PromoWebsiteView';
 import {
   AndroidDirectInstallerSheet,
   OfflineIndicator,
@@ -26,17 +29,20 @@ import {
 import { SetlistsView } from './components/SetlistsView';
 import { SettingsView } from './components/SettingsView';
 import { StudioModals } from './components/StudioModals';
+import { UnlockModal } from './components/UnlockModal';
 import { UploadTracksModal, UploadTracksModalHandle } from './components/UploadTracksModal';
 import { WaveformCanvas } from './components/WaveformCanvas';
 import { useAndroidBackGuard } from './hooks/useAndroidBackGuard';
 import { useAudioExport } from './hooks/useAudioExport';
 import { useBootSplash } from './hooks/useBootSplash';
+import { useFreemiumBilling } from './hooks/useFreemiumBilling';
 import { useMobileLandscape } from './hooks/useMobileLandscape';
 import { usePracticeAudio } from './hooks/usePracticeAudio';
 import { useTrackImporter } from './hooks/useTrackImporter';
 import { TRANSLATIONS } from './i18n/translations';
 import { loadInitialStudioData } from './storage/studioMigration';
 import {
+  clearSavedAudioAndLibraryStorage,
   DEFAULT_SETTINGS,
   deleteAudioBlobFromDB,
   loadAudioBlobFromDB,
@@ -49,8 +55,13 @@ import { PracticeTrack, Setlist, StudioSettings, TrackPreset } from './types/stu
 import {
   isAndroidDevice,
   isHandheldOrTablet,
+  isLowEndDevice,
   isRunningInsideNativeShell,
 } from './utils/platform';
+
+const PromoWebsiteView = lazy(() =>
+  import('./components/PromoWebsiteView').then((mod) => ({ default: mod.PromoWebsiteView }))
+);
 import {
   areTracksAlphabetical,
   arraysEqual,
@@ -98,6 +109,51 @@ function clearPromoRouteFlag(): void {
   }
 }
 
+interface LiveTimecodeProps {
+  initialTime: number;
+  duration: number;
+  subscribeTime: (cb: (sec: number) => void) => () => void;
+}
+
+const LiveTimecode = memo(function LiveTimecode({
+  initialTime,
+  duration,
+  subscribeTime,
+}: LiveTimecodeProps) {
+  const secTextRef = useRef<HTMLSpanElement | null>(null);
+  const lastSecRef = useRef<number>(Math.floor(Math.max(0, initialTime)));
+
+  useEffect(() => {
+    const whole = Math.floor(Math.max(0, initialTime));
+    lastSecRef.current = whole;
+    if (secTextRef.current) {
+      secTextRef.current.textContent = formatTimecode(whole);
+    }
+  }, [initialTime]);
+
+  useEffect(() => {
+    return subscribeTime((sec) => {
+      const whole = Math.floor(Math.max(0, sec));
+      if (whole !== lastSecRef.current) {
+        lastSecRef.current = whole;
+        if (secTextRef.current) {
+          secTextRef.current.textContent = formatTimecode(whole);
+        }
+      }
+    });
+  }, [subscribeTime]);
+
+  return (
+    <div className="font-mono tabular-nums text-lg font-bold text-slate-900 dark:text-zinc-100 whitespace-nowrap">
+      <span ref={secTextRef}>{formatTimecode(lastSecRef.current)}</span>
+      <span className="text-slate-400 dark:text-zinc-500 text-xs font-normal">
+        {' / '}
+        {formatTimecode(duration)}
+      </span>
+    </div>
+  );
+});
+
 export default function App() {
   const initialData = useMemo(() => loadInitialStudioData(), []);
   const [tracks, setTracks] = useState<PracticeTrack[]>(initialData.baseTracks);
@@ -114,16 +170,24 @@ export default function App() {
   const [renameTitleInput, setRenameTitleInput] = useState('');
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [exportSuccessNotice, setExportSuccessNotice] = useState<string | null>(null);
+  const [deferAutoAdvanceForTrial, setDeferAutoAdvanceForTrial] = useState(false);
   const exportSuccessTimerRef = useRef<number | null>(null);
+  const pendingUnlockPlaybackRef = useRef(false);
 
   const { activeTheme, activePalette } = resolveThemeAndPalette(settings);
   const t = TRANSLATIONS[settings.language];
 
+  const lowEndClient = useMemo(() => isLowEndDevice(), []);
   const isMobileClient = useMemo(() => isHandheldOrTablet(), []);
   const isAndroidClient = useMemo(() => isAndroidDevice(), []);
   const isNativeShell = useMemo(() => isRunningInsideNativeShell(), []);
   const bootSplashDone = useBootSplash();
   const isMobileLandscape = useMobileLandscape(isMobileClient);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('low-end-device', lowEndClient);
+  }, [lowEndClient]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -211,7 +275,7 @@ export default function App() {
     const id = window.setTimeout(() => {
       saveTracks(tracks);
       lastSavedStateRef.current.tracks = tracks;
-    }, 200);
+    }, 850);
     return () => window.clearTimeout(id);
   }, [tracks]);
 
@@ -220,7 +284,7 @@ export default function App() {
     const id = window.setTimeout(() => {
       saveSetlists(setlists);
       lastSavedStateRef.current.setlists = setlists;
-    }, 200);
+    }, 450);
     return () => window.clearTimeout(id);
   }, [setlists]);
 
@@ -229,7 +293,7 @@ export default function App() {
     const id = window.setTimeout(() => {
       saveSettings(settings);
       lastSavedStateRef.current.settings = settings;
-    }, 200);
+    }, 350);
     return () => window.clearTimeout(id);
   }, [settings]);
 
@@ -277,7 +341,8 @@ export default function App() {
     };
   }, []);
 
-  const maxBlobCache = isMobileClient ? 24 : 48;
+  const maxBlobCache = lowEndClient ? 1 : isMobileClient ? 3 : 8;
+  const maxDemoBlobCache = lowEndClient || isMobileClient ? 2 : 3;
 
   const resolveTrackBlob = useCallback(
     async (id: string): Promise<Blob | null> => {
@@ -285,8 +350,13 @@ export default function App() {
       if (!tr) return null;
 
       if (tr.source === 'builtin' && tr.builtinKey) {
-        const cached = demoBlobCacheRef.current.get(tr.builtinKey);
-        if (cached) return cached;
+        const demoCache = demoBlobCacheRef.current;
+        const cached = demoCache.get(tr.builtinKey);
+        if (cached) {
+          demoCache.delete(tr.builtinKey);
+          demoCache.set(tr.builtinKey, cached);
+          return cached;
+        }
       } else {
         const blobCache = blobCacheRef.current;
         const cachedLocal = blobCache.get(id);
@@ -302,10 +372,16 @@ export default function App() {
 
       const task = (async (): Promise<Blob | null> => {
         if (tr.source === 'builtin' && tr.builtinKey) {
-          const cached = demoBlobCacheRef.current.get(tr.builtinKey);
+          const demoCache = demoBlobCacheRef.current;
+          const cached = demoCache.get(tr.builtinKey);
           if (cached) return cached;
           const wav = await synthesizeDemoWavBlobAsync(tr.builtinKey);
-          demoBlobCacheRef.current.set(tr.builtinKey, wav);
+          while (demoCache.size >= maxDemoBlobCache) {
+            const oldest = demoCache.keys().next().value;
+            if (oldest === undefined) break;
+            demoCache.delete(oldest);
+          }
+          demoCache.set(tr.builtinKey, wav);
           return wav;
         }
 
@@ -327,7 +403,7 @@ export default function App() {
       inflightBlobRef.current.set(id, task);
       return task;
     },
-    [maxBlobCache]
+    [maxBlobCache, maxDemoBlobCache]
   );
 
   const nextTrackInSetlist = useMemo(() => {
@@ -369,6 +445,7 @@ export default function App() {
   activeSetlistTracksRef.current = activeSetlistTracks;
 
   const handleTrackEnded = useCallback(() => {
+    if (pendingUnlockPlaybackRef.current) return;
     if (!autoAdvanceRef.current) return;
     const list = activeSetlistTracksRef.current;
     if (list.length === 0) return;
@@ -402,7 +479,7 @@ export default function App() {
     resolveBlob: resolveTrackBlob,
     nextTrackId: nextTrackInSetlist?.id ?? null,
     nextPreset: nextTrackInSetlist?.preset ?? null,
-    autoAdvance: Boolean(settings.autoAdvance),
+    autoAdvance: Boolean(settings.autoAdvance) && !deferAutoAdvanceForTrial,
     isMobile: isMobileClient,
     deferLoad: !bootSplashDone,
     preset: activeTrack?.preset ?? FALLBACK_PRESET,
@@ -414,11 +491,37 @@ export default function App() {
   });
 
   const pauseAudio = audio.pause;
+  const stopAudio = audio.stop;
   const prefetchTracks = audio.prefetchTracks;
   const evictTrackCache = audio.evictTrackCache;
   const unlockAudio = audio.unlockAudio;
   const prewarmTrack = audio.prewarmTrack;
   const seekTo = audio.seekTo;
+
+  const freemium = useFreemiumBilling({
+    initialTracks: initialData.baseTracks,
+    bootSplashDone,
+    isPlaying: audio.isPlaying,
+  });
+
+  pendingUnlockPlaybackRef.current = freemium.state.pendingUnlockAfterPlayback;
+  useEffect(() => {
+    setDeferAutoAdvanceForTrial(freemium.state.pendingUnlockAfterPlayback);
+  }, [freemium.state.pendingUnlockAfterPlayback]);
+
+  const isTrackPlayableUnderLicense = useCallback(
+    (tr: PracticeTrack | undefined | null): boolean => {
+      if (!tr) return false;
+      if (freemium.state.isUnlocked || !freemium.state.isPostTrialLocked) return true;
+      if (tr.source === 'builtin') return true;
+      return freemium.state.legacyProtectedTrackIds.has(tr.id);
+    },
+    [
+      freemium.state.isPostTrialLocked,
+      freemium.state.isUnlocked,
+      freemium.state.legacyProtectedTrackIds,
+    ]
+  );
 
   useEffect(() => {
     if (activeTab === 'promo' && audio.isPlaying) {
@@ -442,12 +545,34 @@ export default function App() {
     setActiveTab((curr) => (curr === 'setlists' || curr === 'playlistTracks' ? curr : 'studio'));
   }, []);
 
+  const showExportSuccessRef = useRef<(message: string) => void>(() => {});
+  const isPlayingLiveRef = useRef(audio.isPlaying);
+  isPlayingLiveRef.current = audio.isPlaying;
+
+  const handleTrialLimitReached = useCallback(
+    ({ addedCount }: { addedCount: number; rejectedCount: number }) => {
+      freemium.engageTrialLockSafely(true);
+      if (isPlayingLiveRef.current) {
+        showExportSuccessRef.current(t.freemium.trialEndedDeferredNotice);
+      } else if (addedCount > 0) {
+        showExportSuccessRef.current(
+          t.freemium.trialBatchTrimmedNotice.replace('{added}', String(addedCount))
+        );
+      }
+    },
+    [freemium, t.freemium.trialBatchTrimmedNotice, t.freemium.trialEndedDeferredNotice]
+  );
+
   const importer = useTrackImporter({
     tracksRef,
     activeSetlistIdRef,
     blobCacheRef,
     maxBlobCache,
     allTracksCustomOrderRef,
+    isUnlocked: freemium.state.isUnlocked,
+    trialRemaining: freemium.state.trialRemaining,
+    onTrialImported: freemium.recordTrialTrackImports,
+    onTrialLimitReached: handleTrialLimitReached,
     setTracks,
     setSetlists,
     setActiveTrackId,
@@ -457,14 +582,16 @@ export default function App() {
     storageErrorLabel: t.uploadModal.uploadStorageError,
   });
 
-  // Smart prioritized pre-decoding around the active song & playlist
+  // Gentle neighbor pre-decoding when idle/paused (prefetchTracks yields automatically while playing)
   useEffect(() => {
     if (!bootSplashDone || importer.isImporting) return;
     if (activeTab !== 'studio' && activeTab !== 'playlistTracks' && activeTab !== 'setlists') return;
-    if (activeSetlistTracks.length === 0) return;
+    if (activeSetlistTracks.length <= 1) return;
+    // On handheld devices without Auto-Advance, Next/Prev/Track taps already trigger instant pointerdown prewarm
+    if (isMobileClient && !settings.autoAdvance && activeTab === 'studio') return;
 
     let cancelPrefetch: (() => void) | null = null;
-    const delayMs = activeTab === 'studio' ? 140 : 40;
+    const delayMs = activeTab === 'studio' ? (isMobileClient ? 3500 : 2500) : 1200;
     const timer = window.setTimeout(() => {
       const len = activeSetlistTracks.length;
       const baseIdx = currentTrackIndex >= 0 ? currentTrackIndex : 0;
@@ -480,11 +607,9 @@ export default function App() {
       };
 
       pushIdx((baseIdx + 1) % len);
-      pushIdx((baseIdx - 1 + len) % len);
-      pushIdx((baseIdx + 2) % len);
-      pushIdx((baseIdx + 3) % len);
-      for (let i = 0; i < len && orderedIds.length < (isMobileClient ? 9 : 14); i++) {
-        pushIdx(i);
+      if (!isMobileClient) {
+        pushIdx((baseIdx - 1 + len) % len);
+        pushIdx((baseIdx + 2) % len);
       }
 
       if (orderedIds.length > 0) {
@@ -503,6 +628,7 @@ export default function App() {
     activeSetlistTracks,
     currentTrackIndex,
     isMobileClient,
+    settings.autoAdvance,
     prefetchTracks,
   ]);
 
@@ -524,6 +650,7 @@ export default function App() {
       exportSuccessTimerRef.current = null;
     }, 3200);
   }, []);
+  showExportSuccessRef.current = showExportSuccess;
 
   const audioExporter = useAudioExport({
     activeTrack,
@@ -548,10 +675,12 @@ export default function App() {
     hasPendingDelete: Boolean(pendingDeleteTrack),
     hasReadyExport: Boolean(audioExporter.readyExport),
     showUploadModal,
+    hasUnlockModal: freemium.state.unlockModalOpen,
     onCloseRename: handleCloseRename,
     onCloseDelete: handleCloseDelete,
     onCloseReadyExport: audioExporter.clearReadyExport,
     onCloseUploadModal: handleCloseUploadModal,
+    onCloseUnlockModal: freemium.closeUnlockModal,
     onReturnToRoot: handleReturnToRoot,
   });
 
@@ -567,12 +696,22 @@ export default function App() {
   );
 
   // Setlist & Track Actions
-  const handleCreateSetlist = useCallback((name: string) => {
-    const id = `setlist-${Date.now()}`;
-    setSetlists((prev) => [...prev, { id, name, description: '', trackIds: [], isCustomOrder: false }]);
-    setActiveSetlistId(id);
-    saveActiveIds(activeTrackIdRef.current, id);
-  }, []);
+  const handleCreateSetlist = useCallback(
+    (name: string) => {
+      if (freemium.state.isPostTrialLocked) {
+        freemium.openUnlockModal(true);
+        if (isPlayingLiveRef.current) {
+          showExportSuccessRef.current(t.freemium.trialEndedDeferredNotice);
+        }
+        return;
+      }
+      const id = `setlist-${Date.now()}`;
+      setSetlists((prev) => [...prev, { id, name, description: '', trackIds: [], isCustomOrder: false }]);
+      setActiveSetlistId(id);
+      saveActiveIds(activeTrackIdRef.current, id);
+    },
+    [freemium, t.freemium.trialEndedDeferredNotice]
+  );
 
   const handleDeleteSetlist = useCallback(
     (id: string) => {
@@ -741,6 +880,36 @@ export default function App() {
     [commitSetlists, commitTracks, evictTrackCache]
   );
 
+  const handleClearSavedLibrary = useCallback(async () => {
+    stopAudio();
+    inflightBlobRef.current.clear();
+    blobCacheRef.current.clear();
+    demoBlobCacheRef.current.clear();
+    for (const tr of tracksRef.current) {
+      evictTrackCache(tr.id);
+    }
+
+    await clearSavedAudioAndLibraryStorage();
+
+    sessionEditedSetlistsRef.current.clear();
+    allTracksCustomOrderRef.current = false;
+    setPreviousAllTrackIds(null);
+    lastPrevClickRef.current = 0;
+
+    const freshTracks = createInitialDemoTracks();
+    const freshSetlists = createInitialSetlists();
+    const nextTrackId = freshTracks[0]?.id || '';
+    const nextSetlistId = freshSetlists[0]?.id || 'all';
+
+    commitTracks(freshTracks);
+    commitSetlists(freshSetlists);
+    setActiveTrackId(nextTrackId);
+    setActiveSetlistId(nextSetlistId);
+    saveActiveIds(nextTrackId, nextSetlistId);
+    lastSavedStateRef.current.activeTrackId = nextTrackId;
+    lastSavedStateRef.current.activeSetlistId = nextSetlistId;
+  }, [commitSetlists, commitTracks, evictTrackCache, stopAudio]);
+
   const handleReorderActivePlaylist = useCallback(
     (orderedIds: string[]) => {
       const currentSetlistId = activeSetlistIdRef.current;
@@ -783,17 +952,19 @@ export default function App() {
 
   const audioActionsRef = useRef({
     isPlaying: audio.isPlaying,
-    currentTime: audio.currentTime,
+    getCurrentTime: audio.getCurrentTime,
     play: audio.play,
     pause: audio.pause,
+    stop: audio.stop,
     seekTo: audio.seekTo,
     unlockAudio: audio.unlockAudio,
     prewarmTrack: audio.prewarmTrack,
   });
   audioActionsRef.current.isPlaying = audio.isPlaying;
-  audioActionsRef.current.currentTime = audio.currentTime;
+  audioActionsRef.current.getCurrentTime = audio.getCurrentTime;
   audioActionsRef.current.play = audio.play;
   audioActionsRef.current.pause = audio.pause;
+  audioActionsRef.current.stop = audio.stop;
   audioActionsRef.current.seekTo = audio.seekTo;
   audioActionsRef.current.unlockAudio = audio.unlockAudio;
   audioActionsRef.current.prewarmTrack = audio.prewarmTrack;
@@ -817,10 +988,10 @@ export default function App() {
         else void act.play();
       } else if (e.code === 'ArrowLeft') {
         e.preventDefault();
-        act.seekTo(act.currentTime - 5);
+        act.seekTo(act.getCurrentTime() - 5);
       } else if (e.code === 'ArrowRight') {
         e.preventDefault();
-        act.seekTo(act.currentTime + 5);
+        act.seekTo(act.getCurrentTime() + 5);
       }
     };
 
@@ -834,33 +1005,44 @@ export default function App() {
   }, [activeSetlistId, setlists, t.setlists.allTracks]);
 
   // Media Session integration for Bluetooth pedals, headsets, lockscreen, and desktop media keys
+  const activeTrackTitle = activeTrack?.title;
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    if (!ms || typeof window.MediaMetadata !== 'function' || !resolvedActiveTrackId || !activeTrackTitle) {
+      return;
+    }
+
+    try {
+      ms.metadata = new window.MediaMetadata({
+        title: activeTrackTitle,
+        artist: t.appName,
+        album: activeSetlistId === 'all' ? t.setlists.allTracks : activeSetlistName,
+        artwork: [
+          { src: '/icon-192-v12.png', sizes: '192x192', type: 'image/png' },
+          { src: '/icon-512-v12.png', sizes: '512x512', type: 'image/png' },
+        ],
+      });
+    } catch {
+      // ignore environments without MediaMetadata support
+    }
+  }, [resolvedActiveTrackId, activeTrackTitle, activeSetlistId, activeSetlistName, t.appName, t.setlists.allTracks]);
+
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     if (!ms) return;
-
-    if (typeof window.MediaMetadata === 'function' && activeTrack) {
-      try {
-        ms.metadata = new window.MediaMetadata({
-          title: activeTrack.title,
-          artist: t.appName,
-          album: activeSetlistId === 'all' ? t.setlists.allTracks : activeSetlistName,
-          artwork: [
-            { src: '/icon-192-v12.png', sizes: '192x192', type: 'image/png' },
-            { src: '/icon-512-v12.png', sizes: '512x512', type: 'image/png' },
-          ],
-        });
-      } catch {
-        // ignore environments without MediaMetadata support
-      }
-    }
-
     try {
       ms.playbackState = audio.isPlaying ? 'playing' : 'paused';
     } catch {
       // ignore
     }
-  }, [activeTrack, activeSetlistId, activeSetlistName, audio.isPlaying, t.appName, t.setlists.allTracks]);
+  }, [audio.isPlaying]);
+
+  const isTrackPlayableUnderLicenseRef = useRef(isTrackPlayableUnderLicense);
+  isTrackPlayableUnderLicenseRef.current = isTrackPlayableUnderLicense;
+  const openUnlockModalRef = useRef(freemium.openUnlockModal);
+  openUnlockModalRef.current = freemium.openUnlockModal;
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -879,13 +1061,20 @@ export default function App() {
     };
 
     trySetHandler('play', () => {
+      const currTrack = activeSetlistTracksRef.current.find(
+        (tr) => tr.id === activeTrackIdRef.current
+      );
+      if (!audioActionsRef.current.isPlaying && currTrack && !isTrackPlayableUnderLicenseRef.current(currTrack)) {
+        openUnlockModalRef.current(false);
+        return;
+      }
       void audioActionsRef.current.play();
     });
     trySetHandler('pause', () => {
       audioActionsRef.current.pause();
     });
     trySetHandler('stop', () => {
-      audio.stop();
+      audioActionsRef.current.stop();
     });
     trySetHandler('previoustrack', () => {
       const list = activeSetlistTracksRef.current;
@@ -893,8 +1082,13 @@ export default function App() {
       const idx = list.findIndex((tr) => tr.id === activeTrackIdRef.current);
       const base = idx >= 0 ? idx : 0;
       const prevIdx = (base - 1 + list.length) % list.length;
+      const target = list[prevIdx];
+      if (!audioActionsRef.current.isPlaying && !isTrackPlayableUnderLicenseRef.current(target)) {
+        openUnlockModalRef.current(false);
+        return;
+      }
       autoPlayOnLoadRef.current = audioActionsRef.current.isPlaying;
-      setActiveTrackId(list[prevIdx].id);
+      setActiveTrackId(target.id);
     });
     trySetHandler('nexttrack', () => {
       const list = activeSetlistTracksRef.current;
@@ -902,8 +1096,13 @@ export default function App() {
       const idx = list.findIndex((tr) => tr.id === activeTrackIdRef.current);
       const base = idx >= 0 ? idx : 0;
       const nextIdx = (base + 1) % list.length;
+      const target = list[nextIdx];
+      if (!audioActionsRef.current.isPlaying && !isTrackPlayableUnderLicenseRef.current(target)) {
+        openUnlockModalRef.current(false);
+        return;
+      }
       autoPlayOnLoadRef.current = audioActionsRef.current.isPlaying;
-      setActiveTrackId(list[nextIdx].id);
+      setActiveTrackId(target.id);
     });
     trySetHandler('seekto', (details) => {
       if (typeof details.seekTime === 'number') {
@@ -919,7 +1118,7 @@ export default function App() {
       trySetHandler('nexttrack', null);
       trySetHandler('seekto', null);
     };
-  }, [audio.stop]);
+  }, []);
 
   const handleSelectSetlistInStudio = useCallback(
     (nextId: string) => {
@@ -947,17 +1146,25 @@ export default function App() {
     [isAndroidClient, navigateToTab]
   );
 
-  const playOrSelectTrack = useCallback((id: string) => {
-    const act = audioActionsRef.current;
-    act.unlockAudio();
-    if (id === activeTrackIdRef.current) {
-      void act.play(0);
-    } else {
-      act.prewarmTrack(id);
-      autoPlayOnLoadRef.current = true;
-      setActiveTrackId(id);
-    }
-  }, []);
+  const playOrSelectTrack = useCallback(
+    (id: string) => {
+      const targetTrack = tracksRef.current.find((tr) => tr.id === id);
+      if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(targetTrack)) {
+        freemium.openUnlockModal(false);
+        return;
+      }
+      const act = audioActionsRef.current;
+      act.unlockAudio();
+      if (id === activeTrackIdRef.current) {
+        void act.play(0);
+      } else {
+        act.prewarmTrack(id);
+        autoPlayOnLoadRef.current = true;
+        setActiveTrackId(id);
+      }
+    },
+    [freemium, isTrackPlayableUnderLicense]
+  );
 
   const handleSelectTrackInDropdown = useCallback(
     (id: string) => {
@@ -987,13 +1194,17 @@ export default function App() {
   }, []);
 
   const handleToggleSwapLR = useCallback(() => {
+    if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(activeTrack)) {
+      freemium.openUnlockModal(false);
+      return;
+    }
     setSettings((s) => {
       const next = { ...s, swapLR: !s.swapLR };
       saveSettings(next);
       lastSavedStateRef.current.settings = next;
       return next;
     });
-  }, []);
+  }, [activeTrack, freemium, isTrackPlayableUnderLicense]);
 
   const handleSettingsReset = useCallback(() => {
     saveSettings(DEFAULT_SETTINGS);
@@ -1033,14 +1244,30 @@ export default function App() {
     setPendingRenameTrack(null);
   }, [commitTracks, renameTitleInput]);
 
-  const handleOpenTrackPicker = useCallback(
-    () => uploadModalRef.current?.openAddMusicPicker({ isNewPlaylist: false }),
-    []
-  );
+  const handleOpenTrackPicker = useCallback(() => {
+    if (!freemium.state.isUnlocked && freemium.state.trialRemaining <= 0) {
+      freemium.engageTrialLockSafely(true);
+      if (isPlayingLiveRef.current) {
+        showExportSuccessRef.current(t.freemium.trialEndedDeferredNotice);
+      }
+      return;
+    }
+    uploadModalRef.current?.openAddMusicPicker({ isNewPlaylist: false });
+  }, [freemium, t.freemium.trialEndedDeferredNotice]);
 
-  const handleSetlistOpenUploadModal = useCallback((isNewPlaylist?: boolean) => {
-    uploadModalRef.current?.openAddMusicPicker({ isNewPlaylist });
-  }, []);
+  const handleSetlistOpenUploadModal = useCallback(
+    (isNewPlaylist?: boolean) => {
+      if (!freemium.state.isUnlocked && freemium.state.trialRemaining <= 0) {
+        freemium.engageTrialLockSafely(true);
+        if (isPlayingLiveRef.current) {
+          showExportSuccessRef.current(t.freemium.trialEndedDeferredNotice);
+        }
+        return;
+      }
+      uploadModalRef.current?.openAddMusicPicker({ isNewPlaylist });
+    },
+    [freemium, t.freemium.trialEndedDeferredNotice]
+  );
 
   const handleOpenPromoSite = useCallback(() => navigateToTab('promo'), [navigateToTab]);
 
@@ -1140,14 +1367,16 @@ export default function App() {
 
   if (activeTab === 'promo' && !isNativeShell) {
     return (
-      <PromoWebsiteView
-        language={settings.language}
-        onChangeLanguage={(lang) => handleSettingsUpdate({ language: lang })}
-        onOpenPlayer={() => {
-          clearPromoRouteFlag();
-          navigateToTab('studio');
-        }}
-      />
+      <Suspense fallback={null}>
+        <PromoWebsiteView
+          language={settings.language}
+          onChangeLanguage={(lang) => handleSettingsUpdate({ language: lang })}
+          onOpenPlayer={() => {
+            clearPromoRouteFlag();
+            navigateToTab('studio');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -1219,7 +1448,16 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => void audioExporter.handleExportAudio()}
+                    onClick={() => {
+                      if (freemium.state.isPostTrialLocked) {
+                        freemium.openUnlockModal(true);
+                        if (audio.isPlaying) {
+                          showExportSuccess(t.freemium.trialEndedDeferredNotice);
+                        }
+                        return;
+                      }
+                      void audioExporter.handleExportAudio();
+                    }}
                     disabled={
                       !activeTrack ||
                       !audio.audioBuffer ||
@@ -1236,6 +1474,32 @@ export default function App() {
                     </span>
                   </button>
                 </div>
+                {!freemium.state.isUnlocked && !freemium.state.isDesktopExempt && !audio.isPlaying && (
+                  <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-slate-600 dark:text-zinc-400">
+                    <span className="truncate tabular-nums">
+                      {freemium.state.trialRemaining > 1
+                        ? t.freemium.trialRemainingShort
+                            .replace('{remaining}', String(freemium.state.trialRemaining))
+                            .replace('{total}', String(freemium.state.trialLimit))
+                        : freemium.state.trialRemaining === 1
+                          ? t.freemium.trialOneRemainingShort.replace(
+                              '{total}',
+                              String(freemium.state.trialLimit)
+                            )
+                          : t.freemium.trialEndedShort.replace(
+                              '{total}',
+                              String(freemium.state.trialLimit)
+                            )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => freemium.openUnlockModal(false)}
+                      className="font-semibold text-amber-700 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t.freemium.unlockLinkLabel}
+                    </button>
+                  </div>
+                )}
                 <PWAInstallButton t={t} compact />
               </div>
 
@@ -1276,6 +1540,10 @@ export default function App() {
                           const isSecondClick = now - lastPrevClickRef.current < 2000;
 
                           if (!isSecondClick || activeSetlistTracks.length === 1) {
+                            if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(activeTrack)) {
+                              freemium.openUnlockModal(false);
+                              return;
+                            }
                             lastPrevClickRef.current = now;
                             void audio.play(0);
                             return;
@@ -1285,8 +1553,13 @@ export default function App() {
                           const baseIdx = currentTrackIndex >= 0 ? currentTrackIndex : 0;
                           const prevIdx =
                             (baseIdx - 1 + activeSetlistTracks.length) % activeSetlistTracks.length;
+                          const prevTarget = activeSetlistTracks[prevIdx];
+                          if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(prevTarget)) {
+                            freemium.openUnlockModal(false);
+                            return;
+                          }
                           autoPlayOnLoadRef.current = true;
-                          setActiveTrackId(activeSetlistTracks[prevIdx].id);
+                          setActiveTrackId(prevTarget.id);
                         }}
                         disabled={activeSetlistTracks.length === 0}
                         className="min-h-[42px] px-3 rounded-lg bg-[var(--surface-control)] border border-[var(--surface-border)] flex items-center gap-1 text-xs font-medium text-slate-800 dark:text-zinc-200 hover:border-slate-400 dark:hover:border-zinc-500 disabled:opacity-30 shrink-0 cursor-pointer"
@@ -1314,13 +1587,22 @@ export default function App() {
                           lastPrevClickRef.current = 0;
                           unlockAudio();
                           if (activeSetlistTracks.length === 1) {
+                            if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(activeTrack)) {
+                              freemium.openUnlockModal(false);
+                              return;
+                            }
                             void audio.play(0);
                             return;
                           }
                           const baseIdx = currentTrackIndex >= 0 ? currentTrackIndex : 0;
                           const nextIdx = (baseIdx + 1) % activeSetlistTracks.length;
+                          const nextTarget = activeSetlistTracks[nextIdx];
+                          if (!isPlayingLiveRef.current && !isTrackPlayableUnderLicense(nextTarget)) {
+                            freemium.openUnlockModal(false);
+                            return;
+                          }
                           autoPlayOnLoadRef.current = true;
-                          setActiveTrackId(activeSetlistTracks[nextIdx].id);
+                          setActiveTrackId(nextTarget.id);
                         }}
                         disabled={activeSetlistTracks.length === 0}
                         className="min-h-[42px] px-3 rounded-lg bg-[var(--surface-control)] border border-[var(--surface-border)] flex items-center gap-1 text-xs font-medium text-slate-800 dark:text-zinc-200 hover:border-slate-400 dark:hover:border-zinc-500 disabled:opacity-30 shrink-0 cursor-pointer"
@@ -1352,13 +1634,11 @@ export default function App() {
                   {/* Waveform + Timecode + Manual/Auto Switch */}
                   <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-2.5 flex flex-col gap-2 shadow-sm dark:shadow-none">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="font-mono tabular-nums text-lg font-bold text-slate-900 dark:text-zinc-100 whitespace-nowrap">
-                        {formatTimecode(audio.currentTime)}
-                        <span className="text-slate-400 dark:text-zinc-500 text-xs font-normal">
-                          {' / '}
-                          {formatTimecode(audio.duration || activeTrack.duration)}
-                        </span>
-                      </div>
+                      <LiveTimecode
+                        initialTime={audio.currentTime}
+                        duration={audio.duration || activeTrack.duration}
+                        subscribeTime={audio.subscribeTime}
+                      />
 
                       <div className="inline-flex items-center p-0.5 bg-[var(--surface-base)] rounded-lg border border-[var(--surface-border-subtle)] shrink-0">
                         <button
@@ -1392,6 +1672,8 @@ export default function App() {
                       peaks={audio.peaks}
                       duration={audio.duration || activeTrack.duration}
                       currentTime={audio.currentTime}
+                      subscribeTime={audio.subscribeTime}
+                      getCurrentTime={audio.getCurrentTime}
                       loopA={null}
                       loopB={null}
                       loopEnabled={false}
@@ -1429,7 +1711,7 @@ export default function App() {
                         onClick={audio.stop}
                         className="min-h-[54px] rounded-xl bg-[var(--surface-card)] dark:bg-[var(--surface-control)] border border-[var(--surface-border)] text-slate-800 dark:text-zinc-200 hover:border-slate-400 dark:hover:border-zinc-500 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98] transition-transform shadow-sm dark:shadow-none"
                       >
-                        {audio.currentTime > 0 && !audio.isPlaying ? (
+                        {audio.hasPlaybackProgress && !audio.isPlaying ? (
                           <RotateCcw className="w-4 h-4" />
                         ) : (
                           <Square className="w-4 h-4 fill-current" />
@@ -1440,8 +1722,15 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          if (audio.isPlaying) pauseAudio();
-                          else void audio.play();
+                          if (audio.isPlaying) {
+                            pauseAudio();
+                            return;
+                          }
+                          if (!isTrackPlayableUnderLicense(activeTrack)) {
+                            freemium.openUnlockModal(false);
+                            return;
+                          }
+                          void audio.play();
                         }}
                         disabled={audio.isLoadingAudio}
                         className="col-span-2 min-h-[54px] rounded-xl bg-amber-500 hover:bg-amber-400 text-[var(--accent-fg)] font-bold text-base flex items-center justify-center gap-2.5 cursor-pointer active:scale-[0.98] transition-transform shadow-sm dark:shadow-none"
@@ -1470,7 +1759,13 @@ export default function App() {
                 preset={activeTrack.preset}
                 swapLR={Boolean(settings.swapLR)}
                 t={t}
-                onUpdatePreset={updatePreset}
+                onUpdatePreset={(patch) => {
+                  if (!audio.isPlaying && !isTrackPlayableUnderLicense(activeTrack)) {
+                    freemium.openUnlockModal(false);
+                    return;
+                  }
+                  updatePreset(patch);
+                }}
                 onToggleSwapLR={handleToggleSwapLR}
               />
             )}
@@ -1496,7 +1791,6 @@ export default function App() {
             onRequestDeleteTrack={handleRequestDeleteTrack}
             onUploadTracks={handleOpenTrackPicker}
             onPrewarmTrack={prewarmTrack}
-            onPrefetchTracks={prefetchTracks}
           />
         )}
 
@@ -1527,9 +1821,13 @@ export default function App() {
           <SettingsView
             t={t}
             settings={settings}
+            billing={freemium.state}
             onUpdate={handleSettingsUpdate}
             onResetDefaults={handleSettingsReset}
+            onClearStorage={handleClearSavedLibrary}
             onOpenPromoSite={!isNativeShell ? handleOpenPromoSite : undefined}
+            onOpenUnlock={() => freemium.openUnlockModal(false)}
+            onRestorePurchase={freemium.restorePurchase}
           />
         )}
       </main>
@@ -1566,11 +1864,25 @@ export default function App() {
         t={t}
         existingTitles={existingTitles}
         isImporting={importer.isImporting}
+        isUnlocked={freemium.state.isUnlocked}
+        trialRemaining={freemium.state.trialRemaining}
+        trialLimit={freemium.state.trialLimit}
+        onRequestUnlock={() => freemium.openUnlockModal(true)}
         onRequestOpen={handleOpenUploadModal}
         onClose={handleCloseUploadModal}
         onPreparingImport={importer.handlePreparingImport}
         onImportEmpty={importer.handleImportEmpty}
         onImportFiles={importer.handleImportFiles}
+      />
+
+      <UnlockModal
+        open={freemium.state.unlockModalOpen}
+        t={t}
+        billing={freemium.state}
+        onBuy={freemium.buyUnlock}
+        onRestore={freemium.restorePurchase}
+        onRefreshPrice={freemium.refreshStorePrice}
+        onClose={freemium.closeUnlockModal}
       />
 
       <AndroidDirectInstallerSheet t={t} ready={bootSplashDone} />

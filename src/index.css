@@ -348,3 +348,16 @@ html.dark input[type="range"].studio-slider::-moz-range-thumb {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Native offscreen row virtualization for long playlists & file pickers */
+.perf-list-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
+/* Graceful GPU fallback on weak Android devices: surfaces already use 95-97% opaque fills */
+html.low-end-device .backdrop-blur-md,
+html.low-end-device .backdrop-blur-sm {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}

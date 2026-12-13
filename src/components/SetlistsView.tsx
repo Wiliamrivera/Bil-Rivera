@@ -267,7 +267,7 @@ export const SetlistsView: React.FC<SetlistsViewProps> = React.memo(({
                   return (
                     <div
                       key={track.id}
-                      className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors ${
+                      className={`perf-list-row flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors ${
                         isCurrent ? 'bg-amber-500/10' : 'hover:bg-slate-50 dark:hover:bg-[var(--surface-control)]/50'
                       }`}
                     >

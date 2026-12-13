@@ -281,6 +281,111 @@ export async function deleteAudioBlobFromDB(trackId: string): Promise<void> {
   });
 }
 
+export interface StoredAudioUsageStats {
+  importedCount: number;
+  importedBytes: number;
+}
+
+export async function getStoredAudioUsageStats(): Promise<StoredAudioUsageStats> {
+  try {
+    const db = await openAudioDB();
+    return await new Promise<StoredAudioUsageStats>((resolve) => {
+      if (!db.objectStoreNames.contains(STORE_AUDIO)) {
+        resolve({ importedCount: 0, importedBytes: 0 });
+        return;
+      }
+      let importedCount = 0;
+      let importedBytes = 0;
+      const tx = db.transaction(STORE_AUDIO, 'readonly');
+      const store = tx.objectStore(STORE_AUDIO);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          importedCount += 1;
+          const val = cursor.value as Blob | ArrayBuffer | undefined;
+          if (val && typeof (val as Blob).size === 'number') {
+            importedBytes += (val as Blob).size;
+          } else if (val && typeof (val as ArrayBuffer).byteLength === 'number') {
+            importedBytes += (val as ArrayBuffer).byteLength;
+          }
+          cursor.continue();
+        } else {
+          resolve({ importedCount, importedBytes });
+        }
+      };
+      cursorReq.onerror = () => resolve({ importedCount, importedBytes });
+      tx.onabort = () => resolve({ importedCount, importedBytes });
+    });
+  } catch {
+    return { importedCount: 0, importedBytes: 0 };
+  }
+}
+
+export async function clearSavedAudioAndLibraryStorage(): Promise<void> {
+  try {
+    const db = await openAudioDB();
+    await new Promise<void>((resolve, reject) => {
+      const storeNames = [STORE_AUDIO, STORE_META].filter((name) =>
+        db.objectStoreNames.contains(name)
+      );
+      if (storeNames.length === 0) {
+        resolve();
+        return;
+      }
+      const tx = db.transaction(storeNames, 'readwrite');
+      if (db.objectStoreNames.contains(STORE_AUDIO)) {
+        tx.objectStore(STORE_AUDIO).clear();
+      }
+      if (db.objectStoreNames.contains(STORE_META)) {
+        const metaStore = tx.objectStore(STORE_META);
+        const preserveReq = metaStore.get('freemium_state_v1');
+        preserveReq.onsuccess = () => {
+          const preservedFreemium = preserveReq.result;
+          metaStore.clear();
+          if (preservedFreemium !== undefined) {
+            metaStore.put(preservedFreemium, 'freemium_state_v1');
+          }
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB clear error'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB clear aborted'));
+    });
+  } catch {
+    // proceed with localStorage/cache cleanup even if IndexedDB was unavailable
+  }
+
+  try {
+    localStorage.removeItem(KEYS.tracks);
+    localStorage.removeItem(KEYS.setlists);
+    localStorage.removeItem(KEYS.activeTrackId);
+    localStorage.removeItem(KEYS.activeSetlistId);
+    localStorage.removeItem(KEYS.lastFolderName);
+    localStorage.removeItem(LEGACY_KEYS.tracks);
+    localStorage.removeItem(LEGACY_KEYS.setlists);
+    localStorage.removeItem(LEGACY_KEYS.activeTrackId);
+    localStorage.removeItem(LEGACY_KEYS.activeSetlistId);
+    localStorage.removeItem(LEGACY_KEYS.lastFolderName);
+  } catch {
+    // ignore storage errors
+  }
+
+  // Clear auxiliary runtime Cache Storage entries while keeping core offline app-shell precache intact
+  try {
+    if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+      const cacheNames = await caches.keys();
+      await Promise.all(
+        cacheNames
+          .filter((name) => !name.toLowerCase().includes('precache'))
+          .map((name) => caches.delete(name))
+      );
+    }
+  } catch {
+    // ignore CacheStorage restrictions
+  }
+}
+
 export function loadSavedTracks(): PracticeTrack[] | null {
   try {
     const raw = readStorageWithLegacyMigration(KEYS.tracks, LEGACY_KEYS.tracks);

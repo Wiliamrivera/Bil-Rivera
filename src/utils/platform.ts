@@ -28,13 +28,13 @@ export function isNativeDesktopShell(): boolean {
 
 export function isNativeMobileShell(): boolean {
   if (typeof window === 'undefined') return false;
-  const cap = (
-    window as unknown as {
-      Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
-    }
-  ).Capacitor;
-  if (cap?.isNativePlatform?.()) return true;
-  const plat = cap?.getPlatform?.();
+  const win = window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+    RiveraAndroidBridge?: unknown;
+  };
+  if (win.RiveraAndroidBridge) return true;
+  if (win.Capacitor?.isNativePlatform?.()) return true;
+  const plat = win.Capacitor?.getPlatform?.();
   return plat === 'android' || plat === 'ios';
 }
 
@@ -76,6 +76,29 @@ export function isHandheldOrTablet(): boolean {
   );
 }
 
+let cachedLowEndResult: boolean | null = null;
+
+export function isLowEndDevice(): boolean {
+  if (cachedLowEndResult !== null) return cachedLowEndResult;
+  if (typeof navigator === 'undefined' || isNativeDesktopShell()) {
+    cachedLowEndResult = false;
+    return false;
+  }
+
+  const navCompat = navigator as Navigator & { deviceMemory?: number };
+  const mem = typeof navCompat.deviceMemory === 'number' ? navCompat.deviceMemory : null;
+  const cores = typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : null;
+  const handheld = isHandheldOrTablet();
+
+  const lowMem = mem !== null && mem <= 3;
+  const lowCores = cores !== null && cores <= 4;
+
+  cachedLowEndResult = Boolean(
+    (handheld && (lowMem || lowCores || isAndroidDevice())) || (lowMem && lowCores)
+  );
+  return cachedLowEndResult;
+}
+
 export function createAudioContextSafe(options?: AudioContextOptions): AudioContext | null {
   if (typeof window === 'undefined') return null;
   const Ctor =
@@ -97,12 +120,23 @@ export function createAudioContextSafe(options?: AudioContextOptions): AudioCont
   }
 }
 
-export async function resumeAudioContextSafe(ctx: AudioContext): Promise<void> {
-  if (ctx.state === 'running' || ctx.state === 'closed') return;
+export async function resumeAudioContextSafe(ctx: AudioContext): Promise<boolean> {
+  if (ctx.state === 'closed') return false;
+  if (ctx.state === 'running') return true;
   try {
     await ctx.resume();
+    return (ctx.state as string) === 'running';
   } catch {
-    // Ignore if browser awaits user gesture
+    return false;
+  }
+}
+
+export async function suspendAudioContextSafe(ctx: AudioContext): Promise<void> {
+  if (ctx.state === 'closed' || ctx.state === 'suspended') return;
+  try {
+    await ctx.suspend();
+  } catch {
+    // Ignore suspend failures on locked/closing contexts
   }
 }
 

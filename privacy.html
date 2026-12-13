@@ -90,8 +90,9 @@
         <h2>3. Permissões do Sistema (Android)</h2>
         <ul>
           <li>
-            <strong>Acesso a áudio / mídia (READ_MEDIA_AUDIO / READ_EXTERNAL_STORAGE):</strong> Usado apenas quando
-            você opta por importar arquivos de áudio do armazenamento do dispositivo para o player.
+            <strong>Seletor nativo de arquivos (sem escaneamento automático):</strong> O acesso aos arquivos de áudio
+            ocorre exclusivamente sob demanda, quando você escolhe manualmente as músicas ou pastas pelo seletor oficial
+            do sistema Android. O aplicativo não varre sua biblioteca de mídia em segundo plano.
           </li>
           <li>
             <strong>Manter tela ativa (WAKE_LOCK) e ajustes de áudio (MODIFY_AUDIO_SETTINGS):</strong> Usados para
@@ -103,8 +104,8 @@
         <p>
           <strong>Rivera V/S Player</strong> operates 100% offline on your device. We do not collect, transmit,
           sell, or share any personal information or audio files. Imported tracks, playlists, and settings stay
-          strictly inside your device's local storage. Audio permissions are used solely to let you import your
-          own backing tracks and save exported WAV files locally.
+          strictly inside your device's local storage. Audio files are accessed only when explicitly chosen by you
+          via the Android system file picker, and exported WAV files are saved locally via Downloads or the system Share Sheet.
         </p>
 
         <h2>5. Contato</h2>

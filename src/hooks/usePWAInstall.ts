@@ -25,6 +25,26 @@ export function initAppServiceWorker() {
   if (typeof window === 'undefined' || swInitialized || isRunningInsideNativeShell()) return;
   swInitialized = true;
   try {
+    if (
+      import.meta.env.DEV &&
+      navigator.serviceWorker &&
+      typeof document !== 'undefined' &&
+      !document.getElementById('vite-plugin-pwa:register-dev-sw')
+    ) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          for (const reg of regs) {
+            const url =
+              reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+            if (url.includes('/dev-sw.js')) {
+              reg.unregister().catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
     const hadController = Boolean(navigator.serviceWorker?.controller);
     let sawInitialClaim = false;
     let lastUpdateCheckAt = 0;
@@ -37,6 +57,7 @@ export function initAppServiceWorker() {
       swRegistration.update().catch(() => {});
     };
 
+    const bootAt = Date.now();
     if (navigator.serviceWorker) {
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (!hadController && !sawInitialClaim) {
@@ -46,6 +67,9 @@ export function initAppServiceWorker() {
         controllerChanged = true;
         swNeedRefresh = true;
         notifyListeners();
+        if (Date.now() - bootAt > 10000) {
+          return;
+        }
         try {
           const reloadKey = 'rivera_sw_reloaded_v1';
           const lastReload = Number(window.sessionStorage.getItem(reloadKey) || '0');
@@ -59,9 +83,19 @@ export function initAppServiceWorker() {
       });
     }
 
+    let visibilityCheckTimer: number | null = null;
     document.addEventListener('visibilitychange', () => {
+      if (visibilityCheckTimer !== null) {
+        window.clearTimeout(visibilityCheckTimer);
+        visibilityCheckTimer = null;
+      }
       if (document.visibilityState === 'visible') {
-        triggerCheck();
+        visibilityCheckTimer = window.setTimeout(() => {
+          visibilityCheckTimer = null;
+          if (document.visibilityState === 'visible') {
+            triggerCheck();
+          }
+        }, 2500);
       }
     });
     window.addEventListener('online', triggerCheck);
@@ -80,12 +114,17 @@ export function initAppServiceWorker() {
           if (typeof navigator !== 'undefined' && navigator.onLine) {
             reg.update().catch(() => {});
           }
-        }, 1800);
+        }, 4500);
         if (swPollIntervalId !== null) {
           window.clearInterval(swPollIntervalId);
         }
         swPollIntervalId = window.setInterval(() => {
-          if (typeof navigator !== 'undefined' && navigator.onLine) {
+          if (
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'visible' &&
+            typeof navigator !== 'undefined' &&
+            navigator.onLine
+          ) {
             reg.update().catch(() => {});
           }
         }, 5 * 60 * 1000);
@@ -134,6 +173,9 @@ export function usePWAUpdate() {
   }, []);
 
   const applyUpdate = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return;
+    }
     try {
       if (typeof caches !== 'undefined') {
         const keys = await caches.keys();
@@ -377,7 +419,14 @@ export function usePWAInstall() {
   }, []);
 
   const directUrl = getDirectAppInstallerUrl();
-  const chromeIntentUrl = isAndroid ? getAndroidChromeIntentUrl(directUrl) : '';
+  const fallbackCurrentInstallUrl =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'https:' || window.location.protocol === 'http:')
+      ? `${window.location.origin}/?install=1`
+      : '';
+  const chromeIntentUrl = isAndroid
+    ? getAndroidChromeIntentUrl(directUrl || fallbackCurrentInstallUrl)
+    : '';
 
   return {
     isInstallable: !isRunningInsideNativeShell() && !inIframe && !!deferredPrompt,

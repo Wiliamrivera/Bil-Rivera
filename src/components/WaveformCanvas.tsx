@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { formatTimecode } from '../audio/audioUtils';
 import { AppColorPalette, SnapMode, SongSection } from '../types/studio';
+import { isLowEndDevice } from '../utils/platform';
 
 interface WaveformCanvasProps {
   peaks: Float32Array;
   duration: number;
   currentTime: number;
+  subscribeTime?: (cb: (sec: number) => void) => () => void;
+  getCurrentTime?: () => number;
   loopA: number | null;
   loopB: number | null;
   loopEnabled: boolean;
@@ -207,6 +210,8 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
   peaks,
   duration,
   currentTime,
+  subscribeTime,
+  getCurrentTime,
   loopA,
   loopB,
   loopEnabled,
@@ -232,10 +237,19 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
   const colors = WAVEFORM_COLORS[palette]?.[isDark ? 'dark' : 'light'] || WAVEFORM_COLORS.amber[isDark ? 'dark' : 'light'];
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const unplayedLayerRef = useRef<HTMLCanvasElement | null>(null);
+  const playedLayerRef = useRef<HTMLCanvasElement | null>(null);
+  const layerMetaRef = useRef<{ width: number; height: number; dpr: number; headerH: number; waveBottom: number }>({
+    width: 0,
+    height: 0,
+    dpr: 1,
+    headerH: 0,
+    waveBottom: 0,
+  });
+
   const [viewStart, setViewStart] = useState(0);
   const [dragTarget, setDragTarget] = useState<DragTarget>(null);
   const [touchScrubActive, setTouchScrubActive] = useState(false);
-  const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -256,6 +270,22 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     hasDragged: boolean;
   } | null>(null);
 
+  const liveTimeRef = useRef<number>(getCurrentTime ? getCurrentTime() : currentTime);
+  const viewStartRef = useRef<number>(viewStart);
+  viewStartRef.current = viewStart;
+  const hoverTimeRef = useRef<number | null>(null);
+  const hoverBadgeRef = useRef<HTMLDivElement | null>(null);
+  const touchScrubActiveRef = useRef<boolean>(touchScrubActive);
+  touchScrubActiveRef.current = touchScrubActive;
+  const lastCompositedRef = useRef<{
+    px: number;
+    width: number;
+    height: number;
+    hover: number | null;
+    scrub: boolean;
+    drag: DragTarget;
+  } | null>(null);
+
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(hover: none) and (pointer: coarse)');
@@ -268,6 +298,8 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
   }, []);
 
   const viewSpan = duration > 0 ? duration / Math.max(1, zoom) : 1;
+  const viewSpanRef = useRef<number>(viewSpan);
+  viewSpanRef.current = viewSpan;
 
   // Clamp viewStart when zoom or duration changes
   useEffect(() => {
@@ -278,15 +310,6 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     const maxStart = Math.max(0, duration - viewSpan);
     setViewStart((prev) => Math.max(0, Math.min(maxStart, prev)));
   }, [duration, viewSpan]);
-
-  // Follow playhead smoothly when zoomed in
-  useEffect(() => {
-    if (!followPlayhead || zoom <= 1.05 || duration <= 0 || dragTarget !== null) return;
-    if (currentTime < viewStart || currentTime > viewStart + viewSpan * 0.9) {
-      const target = Math.max(0, Math.min(duration - viewSpan, currentTime - viewSpan * 0.18));
-      setViewStart(target);
-    }
-  }, [currentTime, duration, followPlayhead, zoom, viewStart, viewSpan, dragTarget]);
 
   const snapIfEnabled = useCallback(
     (rawSec: number) => {
@@ -319,270 +342,366 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     [viewSpan, viewStart]
   );
 
-  // Render high-DPI waveform canvas
+  // Fast composite draw (~0.05ms GPU blit from cached unplayed/played offscreen layers + playhead hairline)
+  const compositePlayheadFrame = useCallback(
+    (force = false) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const canvas = canvasRef.current;
+      const unplayedCanvas = unplayedLayerRef.current;
+      const playedCanvas = playedLayerRef.current;
+      const meta = layerMetaRef.current;
+      if (!canvas || !unplayedCanvas || !playedCanvas || meta.width <= 0 || meta.height <= 0) return;
+
+      const { width, height, dpr, headerH, waveBottom } = meta;
+      const vs = viewStartRef.current;
+      const span = viewSpanRef.current || 1;
+      const cur = liveTimeRef.current;
+      const px = duration > 0 ? ((cur - vs) / span) * width : 0;
+      const hTime = hoverTimeRef.current;
+      const tScrub = touchScrubActiveRef.current;
+      const activeDrag = dragTargetRef.current;
+
+      const last = lastCompositedRef.current;
+      if (
+        !force &&
+        last &&
+        last.width === width &&
+        last.height === height &&
+        last.hover === hTime &&
+        last.scrub === tScrub &&
+        last.drag === activeDrag &&
+        activeDrag === null &&
+        !tScrub &&
+        hTime === null &&
+        Math.abs(px - last.px) < 0.35
+      ) {
+        return;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      lastCompositedRef.current = {
+        px,
+        width,
+        height,
+        hover: hTime,
+        scrub: tScrub,
+        drag: activeDrag,
+      };
+
+      const canvasW = unplayedCanvas.width;
+      const canvasH = unplayedCanvas.height;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // 1. Blit full static unplayed scene
+      ctx.drawImage(unplayedCanvas, 0, 0, canvasW, canvasH, 0, 0, width, height);
+
+      if (duration > 0) {
+        // 2. Blit played region [0 .. px]
+        if (px > 0.5) {
+          const clampedPx = Math.min(width, px);
+          const srcW = Math.min(canvasW, Math.round(clampedPx * dpr));
+          if (srcW > 0) {
+            ctx.drawImage(playedCanvas, 0, 0, srcW, canvasH, 0, 0, srcW / dpr, height);
+          }
+        }
+
+        // 3. Draw Hover / Touch-Preview Hairline
+        if (hTime !== null && (activeDrag === null || tScrub)) {
+          const hx = ((hTime - vs) / span) * width;
+          ctx.strokeStyle = tScrub
+            ? colors.hoverPreview
+            : isDark
+              ? 'rgba(255,255,255,0.25)'
+              : 'rgba(15,23,42,0.35)';
+          ctx.lineWidth = tScrub ? 1.5 : 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(hx, headerH);
+          ctx.lineTo(hx, waveBottom);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // 4. Draw Playhead
+        if (px >= -2 && px <= width + 2) {
+          const playheadColor = isDark ? '#FFFFFF' : '#0F172A';
+          ctx.strokeStyle = playheadColor;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px, headerH);
+          ctx.lineTo(px, waveBottom);
+          ctx.stroke();
+
+          ctx.fillStyle = playheadColor;
+          ctx.beginPath();
+          ctx.moveTo(px - 6, headerH);
+          ctx.lineTo(px + 6, headerH);
+          ctx.lineTo(px, headerH + 8);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    },
+    [colors.hoverPreview, duration, isDark]
+  );
+
+  const updateHoverTime = useCallback(
+    (nextHover: number | null) => {
+      if (hoverTimeRef.current === nextHover) return;
+      hoverTimeRef.current = nextHover;
+      const badge = hoverBadgeRef.current;
+      if (badge) {
+        if (nextHover !== null && duration > 0) {
+          badge.textContent = formatTimecode(nextHover, true);
+          badge.style.display = '';
+        } else {
+          badge.style.display = 'none';
+        }
+      }
+      compositePlayheadFrame(true);
+    },
+    [compositePlayheadFrame, duration]
+  );
+
+  // Pre-render static unplayed & played offscreen waveform layers ONLY when geometry/peaks/zoom/theme change
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxDpr = isLowEndDevice() ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const width = container.clientWidth;
     const height = container.clientHeight;
     if (width <= 0 || height <= 0) return;
 
-    if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
+    const targetW = Math.floor(width * dpr);
+    const targetH = Math.floor(height * dpr);
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!unplayedLayerRef.current) {
+      unplayedLayerRef.current = document.createElement('canvas');
+    }
+    if (!playedLayerRef.current) {
+      playedLayerRef.current = document.createElement('canvas');
+    }
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
+    const unplayedCanvas = unplayedLayerRef.current;
+    const playedCanvas = playedLayerRef.current;
 
-    // Background
-    ctx.fillStyle = colors.bg;
-    ctx.fillRect(0, 0, width, height);
+    if (unplayedCanvas.width !== targetW || unplayedCanvas.height !== targetH) {
+      unplayedCanvas.width = targetW;
+      unplayedCanvas.height = targetH;
+    }
+    if (playedCanvas.width !== targetW || playedCanvas.height !== targetH) {
+      playedCanvas.width = targetW;
+      playedCanvas.height = targetH;
+    }
 
     const hasSections = sections.length > 0;
     const headerH = hasSections ? 24 : 0;
     const waveTop = headerH + 4;
-    const waveBottom = height - 18; // Compact bottom timeline ruler
+    const waveBottom = height - 18;
     const waveMid = (waveTop + waveBottom) / 2;
     const waveHalfH = Math.max(14, (waveBottom - waveTop) / 2 - 3);
 
-    if (hasSections) {
-      // Section lane background
-      ctx.fillStyle = colors.laneBg;
-      ctx.fillRect(0, 0, width, headerH);
+    layerMetaRef.current = { width, height, dpr, headerH, waveBottom };
+
+    const drawStaticLayer = (layer: HTMLCanvasElement, playedVariant: boolean) => {
+      const ctx = layer.getContext('2d');
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Background
+      ctx.fillStyle = colors.bg;
+      ctx.fillRect(0, 0, width, height);
+
+      if (hasSections) {
+        ctx.fillStyle = colors.laneBg;
+        ctx.fillRect(0, 0, width, headerH);
+        ctx.strokeStyle = colors.divider;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, headerH);
+        ctx.lineTo(width, headerH);
+        ctx.stroke();
+      }
+
+      // Bottom ruler background
+      ctx.fillStyle = colors.rulerBg;
+      ctx.fillRect(0, waveBottom, width, height - waveBottom);
       ctx.strokeStyle = colors.divider;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(0, headerH);
-      ctx.lineTo(width, headerH);
+      ctx.moveTo(0, waveBottom);
+      ctx.lineTo(width, waveBottom);
       ctx.stroke();
-    }
 
-    // Bottom ruler background
-    ctx.fillStyle = colors.rulerBg;
-    ctx.fillRect(0, waveBottom, width, height - waveBottom);
-    ctx.strokeStyle = colors.divider;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, waveBottom);
-    ctx.lineTo(width, waveBottom);
-    ctx.stroke();
+      if (duration > 0) {
+        // Section spans
+        sections.forEach((sec) => {
+          const x1 = timeToX(sec.startTime, width);
+          const x2 = timeToX(sec.endTime, width);
+          if (x2 < 0 || x1 > width) return;
+          const clampedX1 = Math.max(0, x1);
+          const clampedX2 = Math.min(width, x2);
+          const segW = clampedX2 - clampedX1;
+          if (segW <= 1) return;
 
-    if (duration > 0) {
-      // Draw section spans
-      sections.forEach((sec) => {
-        const x1 = timeToX(sec.startTime, width);
-        const x2 = timeToX(sec.endTime, width);
-        if (x2 < 0 || x1 > width) return;
-        const clampedX1 = Math.max(0, x1);
-        const clampedX2 = Math.min(width, x2);
-        const segW = clampedX2 - clampedX1;
-        if (segW <= 1) return;
+          ctx.fillStyle = `${sec.color}24`;
+          ctx.fillRect(clampedX1, 0, segW, headerH);
+          ctx.fillStyle = sec.color;
+          ctx.fillRect(clampedX1, 0, segW, 3);
 
-        ctx.fillStyle = `${sec.color}24`;
-        ctx.fillRect(clampedX1, 0, segW, headerH);
-        ctx.fillStyle = sec.color;
-        ctx.fillRect(clampedX1, 0, segW, 3);
-
-        ctx.strokeStyle = `${sec.color}55`;
-        ctx.beginPath();
-        ctx.moveTo(clampedX1, 0);
-        ctx.lineTo(clampedX1, waveBottom);
-        ctx.stroke();
-
-        if (segW > 36) {
-          ctx.fillStyle = isDark ? '#E5E7EB' : '#0F172A';
-          ctx.font = '600 11px "Plus Jakarta Sans", sans-serif';
-          ctx.textBaseline = 'middle';
-          ctx.save();
+          ctx.strokeStyle = `${sec.color}55`;
           ctx.beginPath();
-          ctx.rect(clampedX1 + 4, 2, segW - 8, headerH - 4);
-          ctx.clip();
-          ctx.fillText(sec.label, clampedX1 + 6, headerH / 2 + 1);
-          ctx.restore();
-        }
-      });
-
-      // Draw Beat & Bar Grid
-      if (showBeatGrid && bpm > 0) {
-        const beatDur = 60 / bpm;
-        const firstBeatIdx = Math.max(0, Math.floor((viewStart - beatOffset) / beatDur));
-        const lastBeatIdx = Math.ceil((viewStart + viewSpan - beatOffset) / beatDur);
-        const pxPerBeat = (beatDur / viewSpan) * width;
-
-        for (let b = firstBeatIdx; b <= lastBeatIdx; b++) {
-          const bt = beatOffset + b * beatDur;
-          if (bt < 0 || bt > duration) continue;
-          const x = timeToX(bt, width);
-          const isBar = ((b % beatsPerBar) + beatsPerBar) % beatsPerBar === 0;
-
-          if (!isBar && pxPerBeat < 14) continue;
-
-          ctx.strokeStyle = isDark
-            ? isBar
-              ? 'rgba(255,255,255,0.12)'
-              : 'rgba(255,255,255,0.04)'
-            : isBar
-              ? 'rgba(15,23,42,0.14)'
-              : 'rgba(15,23,42,0.05)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(x, waveTop);
-          ctx.lineTo(x, waveBottom);
+          ctx.moveTo(clampedX1, 0);
+          ctx.lineTo(clampedX1, waveBottom);
           ctx.stroke();
 
-          if (isBar && pxPerBeat * beatsPerBar > 28) {
-            const barNum = Math.floor(b / beatsPerBar) + 1;
-            ctx.fillStyle = isDark ? '#71717A' : '#64748B';
-            ctx.font = '500 10px "JetBrains Mono", monospace';
+          if (segW > 36) {
+            ctx.fillStyle = isDark ? '#E5E7EB' : '#0F172A';
+            ctx.font = '600 11px "Plus Jakarta Sans", sans-serif';
             ctx.textBaseline = 'middle';
-            ctx.fillText(String(barNum), x + 4, waveBottom + 11);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(clampedX1 + 4, 2, segW - 8, headerH - 4);
+            ctx.clip();
+            ctx.fillText(sec.label, clampedX1 + 6, headerH / 2 + 1);
+            ctx.restore();
+          }
+        });
+
+        // Beat & Bar Grid
+        if (showBeatGrid && bpm > 0) {
+          const beatDur = 60 / bpm;
+          const firstBeatIdx = Math.max(0, Math.floor((viewStart - beatOffset) / beatDur));
+          const lastBeatIdx = Math.ceil((viewStart + viewSpan - beatOffset) / beatDur);
+          const pxPerBeat = (beatDur / viewSpan) * width;
+
+          for (let b = firstBeatIdx; b <= lastBeatIdx; b++) {
+            const bt = beatOffset + b * beatDur;
+            if (bt < 0 || bt > duration) continue;
+            const x = timeToX(bt, width);
+            const isBar = ((b % beatsPerBar) + beatsPerBar) % beatsPerBar === 0;
+
+            if (!isBar && pxPerBeat < 14) continue;
+
+            ctx.strokeStyle = isDark
+              ? isBar
+                ? 'rgba(255,255,255,0.12)'
+                : 'rgba(255,255,255,0.04)'
+              : isBar
+                ? 'rgba(15,23,42,0.14)'
+                : 'rgba(15,23,42,0.05)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(x, waveTop);
+            ctx.lineTo(x, waveBottom);
+            ctx.stroke();
+
+            if (isBar && pxPerBeat * beatsPerBar > 28) {
+              const barNum = Math.floor(b / beatsPerBar) + 1;
+              ctx.fillStyle = isDark ? '#71717A' : '#64748B';
+              ctx.font = '500 10px "JetBrains Mono", monospace';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(String(barNum), x + 4, waveBottom + 11);
+            }
           }
         }
-      }
 
-      // Draw A-B Loop Region Overlay
-      if (loopA !== null && loopB !== null && loopB > loopA) {
-        const ax = timeToX(loopA, width);
-        const bx = timeToX(loopB, width);
-        const clampedA = Math.max(0, ax);
-        const clampedB = Math.min(width, bx);
-        if (clampedB > clampedA) {
-          ctx.fillStyle = loopEnabled
-            ? colors.loopOverlay
-            : isDark
-              ? 'rgba(148, 163, 184, 0.08)'
-              : 'rgba(100, 116, 139, 0.12)';
-          ctx.fillRect(clampedA, headerH, clampedB - clampedA, waveBottom - headerH);
+        // Loop Region Overlay
+        if (loopA !== null && loopB !== null && loopB > loopA) {
+          const ax = timeToX(loopA, width);
+          const bx = timeToX(loopB, width);
+          const clampedA = Math.max(0, ax);
+          const clampedB = Math.min(width, bx);
+          if (clampedB > clampedA) {
+            ctx.fillStyle = loopEnabled
+              ? colors.loopOverlay
+              : isDark
+                ? 'rgba(148, 163, 184, 0.08)'
+                : 'rgba(100, 116, 139, 0.12)';
+            ctx.fillRect(clampedA, headerH, clampedB - clampedA, waveBottom - headerH);
+          }
         }
-      }
 
-      // Center zero line
-      ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.1)';
-      ctx.beginPath();
-      ctx.moveTo(0, waveMid);
-      ctx.lineTo(width, waveMid);
-      ctx.stroke();
+        // Center zero line
+        ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.1)';
+        ctx.beginPath();
+        ctx.moveTo(0, waveMid);
+        ctx.lineTo(width, waveMid);
+        ctx.stroke();
 
-      // Draw Waveform Bars (only switch fillStyle when color group changes)
-      if (peaks.length > 0) {
-        const barStep = 3;
-        const barW = 2;
-        const numBars = Math.floor(width / barStep);
-        const hasLoop = loopA !== null && loopB !== null && loopB > loopA && loopEnabled;
-        let lastStyle = -1;
+        // Waveform Bars
+        if (peaks.length > 0) {
+          const barStep = 3;
+          const barW = 2;
+          const numBars = Math.floor(width / barStep);
+          const hasLoop = loopA !== null && loopB !== null && loopB > loopA && loopEnabled;
+          let lastLoopGroup = -1;
 
-        for (let i = 0; i < numBars; i++) {
-          const x = i * barStep;
-          const t = viewStart + (x / width) * viewSpan;
-          if (t < 0 || t > duration) continue;
+          for (let i = 0; i < numBars; i++) {
+            const x = i * barStep;
+            const t = viewStart + (x / width) * viewSpan;
+            if (t < 0 || t > duration) continue;
 
-          const peakIdx = Math.min(peaks.length - 1, Math.max(0, Math.floor((t / duration) * peaks.length)));
-          const amp = Math.max(0.03, peaks[peakIdx]);
-          const barH = amp * waveHalfH;
+            const peakIdx = Math.min(peaks.length - 1, Math.max(0, Math.floor((t / duration) * peaks.length)));
+            const amp = Math.max(0.03, peaks[peakIdx]);
+            const barH = amp * waveHalfH;
 
-          const inLoop = hasLoop && t >= (loopA as number) && t <= (loopB as number);
-          const isPlayed = t <= currentTime;
-          const styleCode = inLoop ? (isPlayed ? 3 : 2) : isPlayed ? 1 : 0;
-
-          if (styleCode !== lastStyle) {
-            lastStyle = styleCode;
-            ctx.fillStyle =
-              styleCode === 3
-                ? colors.barLoopPlayed
-                : styleCode === 2
+            const inLoopGroup = hasLoop && t >= (loopA as number) && t <= (loopB as number) ? 1 : 0;
+            if (inLoopGroup !== lastLoopGroup) {
+              lastLoopGroup = inLoopGroup;
+              ctx.fillStyle = playedVariant
+                ? inLoopGroup
+                  ? colors.barLoopPlayed
+                  : colors.barPlayed
+                : inLoopGroup
                   ? colors.barLoopUnplayed
-                  : styleCode === 1
-                    ? colors.barPlayed
-                    : colors.barUnplayed;
-          }
+                  : colors.barUnplayed;
+            }
 
-          ctx.fillRect(x, waveMid - barH, barW, barH * 2);
+            ctx.fillRect(x, waveMid - barH, barW, barH * 2);
+          }
+        }
+
+        // Loop A & Loop B Markers
+        if (loopA !== null) {
+          drawLoopMarkerFlag(ctx, timeToX(loopA, width), width, headerH, waveBottom, loopEnabled, colors, 'A');
+        }
+        if (loopB !== null) {
+          drawLoopMarkerFlag(ctx, timeToX(loopB, width), width, headerH, waveBottom, loopEnabled, colors, 'B');
         }
       }
 
-      // Draw Loop A & Loop B Markers
-      if (loopA !== null) {
-        drawLoopMarkerFlag(
-          ctx,
-          timeToX(loopA, width),
-          width,
-          headerH,
-          waveBottom,
-          loopEnabled,
-          colors,
-          'A'
-        );
-      }
-      if (loopB !== null) {
-        drawLoopMarkerFlag(
-          ctx,
-          timeToX(loopB, width),
-          width,
-          headerH,
-          waveBottom,
-          loopEnabled,
-          colors,
-          'B'
-        );
-      }
+      ctx.restore();
+    };
 
-      // Draw Hover / Touch-Preview Hairline
-      if (hoverTime !== null && (dragTarget === null || touchScrubActive)) {
-        const hx = timeToX(hoverTime, width);
-        ctx.strokeStyle = touchScrubActive
-          ? colors.hoverPreview
-          : isDark
-            ? 'rgba(255,255,255,0.25)'
-            : 'rgba(15,23,42,0.35)';
-        ctx.lineWidth = touchScrubActive ? 1.5 : 1;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(hx, headerH);
-        ctx.lineTo(hx, waveBottom);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
-      // Draw Playhead
-      const px = timeToX(currentTime, width);
-      if (px >= -2 && px <= width + 2) {
-        const playheadColor = isDark ? '#FFFFFF' : '#0F172A';
-        ctx.strokeStyle = playheadColor;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(px, headerH);
-        ctx.lineTo(px, waveBottom);
-        ctx.stroke();
-
-        // Playhead triangle
-        ctx.fillStyle = playheadColor;
-        ctx.beginPath();
-        ctx.moveTo(px - 6, headerH);
-        ctx.lineTo(px + 6, headerH);
-        ctx.lineTo(px, headerH + 8);
-        ctx.closePath();
-        ctx.fill();
-      }
-    }
-
-    ctx.restore();
+    drawStaticLayer(unplayedCanvas, false);
+    drawStaticLayer(playedCanvas, true);
+    lastCompositedRef.current = null;
+    compositePlayheadFrame(true);
   }, [
     beatOffset,
     beatsPerBar,
     bpm,
     canvasSize,
     colors,
-    currentTime,
-    dragTarget,
+    compositePlayheadFrame,
     duration,
-    hoverTime,
     isDark,
     loopA,
     loopB,
@@ -591,10 +710,43 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     sections,
     showBeatGrid,
     timeToX,
-    touchScrubActive,
     viewSpan,
     viewStart,
   ]);
+
+  // Sync discrete currentTime updates (seek, pause, stop, track switch)
+  useEffect(() => {
+    liveTimeRef.current = currentTime;
+    if (followPlayhead && zoom > 1.05 && duration > 0 && dragTarget === null) {
+      if (currentTime < viewStart || currentTime > viewStart + viewSpan * 0.9) {
+        const target = Math.max(0, Math.min(duration - viewSpan, currentTime - viewSpan * 0.18));
+        setViewStart(target);
+      }
+    }
+    compositePlayheadFrame(true);
+  }, [compositePlayheadFrame, currentTime, dragTarget, duration, followPlayhead, viewSpan, viewStart, zoom]);
+
+  // Redraw when touch scrub or drag target state changes
+  useEffect(() => {
+    compositePlayheadFrame(true);
+  }, [compositePlayheadFrame, touchScrubActive, dragTarget]);
+
+  // High-FPS playhead subscription during active playback (0 React renders)
+  useEffect(() => {
+    if (!subscribeTime) return;
+    return subscribeTime((sec) => {
+      liveTimeRef.current = sec;
+      if (followPlayhead && zoom > 1.05 && duration > 0 && dragTargetRef.current === null) {
+        const vs = viewStartRef.current;
+        const span = viewSpanRef.current;
+        if (sec < vs || sec > vs + span * 0.9) {
+          const target = Math.max(0, Math.min(duration - span, sec - span * 0.18));
+          setViewStart(target);
+        }
+      }
+      compositePlayheadFrame();
+    });
+  }, [compositePlayheadFrame, duration, followPlayhead, subscribeTime, zoom]);
 
   // Redraw when container resizes
   useEffect(() => {
@@ -654,6 +806,8 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
   const applyDragAtTime = useCallback(
     (target: DragTarget, snappedTime: number) => {
       if (target === 'playhead') {
+        liveTimeRef.current = snappedTime;
+        compositePlayheadFrame(true);
         scrubHelpersRef.current.onSeek(snappedTime);
       } else if (target === 'loopA') {
         const maxA = loopB !== null ? loopB - 0.15 : duration;
@@ -663,7 +817,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
         scrubHelpersRef.current.onLoopBChange(Math.max(minB, snappedTime));
       }
     },
-    [duration, loopA, loopB]
+    [compositePlayheadFrame, duration, loopA, loopB]
   );
 
   const isTouchPointerEvent = useCallback((pointerType: string) => {
@@ -684,7 +838,6 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     const x = e.clientX - rect.left;
     const clickedTime = clientXToTime(e.clientX);
 
-    // Clicking inside top section marker band jumps/loops section on desktop mouse only
     if (!isTouch && sections.length > 0 && y <= 26) {
       const hit = sections.find((s) => clickedTime >= s.startTime && clickedTime <= s.endTime);
       if (hit) {
@@ -697,13 +850,11 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
       }
     }
 
-    // Hit-test Loop A & Loop B handles within 12px
     const ax = loopA !== null ? timeToX(loopA, rect.width) : -999;
     const bx = loopB !== null ? timeToX(loopB, rect.width) : -999;
     const resolvedTarget: DragTarget =
       Math.abs(x - ax) <= 12 ? 'loopA' : Math.abs(x - bx) <= 12 ? 'loopB' : 'playhead';
 
-    // Desktop mouse responds immediately; touch requires steady 550ms long-press + drag
     if (!isTouch) {
       canvas.setPointerCapture(e.pointerId);
       dragTargetRef.current = resolvedTarget;
@@ -732,7 +883,6 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
       pending.unlocked = true;
       containerRef.current?.setAttribute('data-no-tab-swipe', 'true');
 
-      // Synchronously prevent browser scroll while unlocked touch scrub is active
       if (!touchMoveGuardRef.current) {
         const preventScroll = (ev: TouchEvent) => {
           ev.preventDefault();
@@ -754,7 +904,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
       setDragTarget(pending.targetMode);
       setTouchScrubActive(true);
       const t = scrubHelpersRef.current.clientXToTime(pending.lastClientX);
-      setHoverTime(scrubHelpersRef.current.snapIfEnabled(t));
+      updateHoverTime(scrubHelpersRef.current.snapIfEnabled(t));
     }, TOUCH_HOLD_MS);
   };
 
@@ -774,7 +924,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
 
       const t = clientXToTime(e.clientX);
       const snapped = snapIfEnabled(t);
-      setHoverTime(snapped);
+      updateHoverTime(snapped);
 
       if (!pending.hasDragged) {
         if (Math.abs(e.clientX - pending.startX) < TOUCH_UNLOCK_DRAG_PX) {
@@ -793,7 +943,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     }
 
     const t = clientXToTime(e.clientX);
-    setHoverTime(t);
+    updateHoverTime(t);
 
     const activeTarget = dragTargetRef.current;
     if (!activeTarget) return;
@@ -817,7 +967,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
     setDragTarget(null);
     setTouchScrubActive(false);
     if (isTouch) {
-      setHoverTime(null);
+      updateHoverTime(null);
     }
   };
 
@@ -851,7 +1001,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
           dragTargetRef.current = null;
           setDragTarget(null);
           setTouchScrubActive(false);
-          setHoverTime(null);
+          updateHoverTime(null);
         }}
         className={`relative w-full ${
           compactLandscape ? 'h-20' : 'h-24 sm:h-32 md:h-36'
@@ -872,7 +1022,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
           onPointerLeave={(e) => {
             const isTouch = isTouchPointerEvent(e.pointerType);
             if (!isTouch) {
-              setHoverTime(null);
+              updateHoverTime(null);
             }
             if (!dragTargetRef.current && !touchHoldRef.current?.unlocked) {
               clearTouchHold();
@@ -890,11 +1040,11 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = React.memo(({
           </div>
         )}
 
-        {hoverTime !== null && duration > 0 && (
-          <div className="pointer-events-none absolute top-2 right-2.5 px-2 py-0.5 rounded bg-[var(--surface-base-translucent)] border border-[var(--surface-border)] text-[11px] font-mono tabular-nums text-amber-700 dark:text-amber-300">
-            {formatTimecode(hoverTime, true)}
-          </div>
-        )}
+        <div
+          ref={hoverBadgeRef}
+          style={{ display: 'none' }}
+          className="pointer-events-none absolute top-2 right-2.5 px-2 py-0.5 rounded bg-[var(--surface-base-translucent)] border border-[var(--surface-border)] text-[11px] font-mono tabular-nums text-amber-700 dark:text-amber-300"
+        />
       </div>
 
       {/* Pan slider when zoomed in */}

@@ -6,8 +6,61 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
+      ...(hmrDisabled
+        ? [
+            {
+              name: 'rivera-disable-hmr-pwa-dev-guard',
+              apply: 'serve' as const,
+              configureServer(server: {
+                middlewares: {
+                  use: (
+                    fn: (
+                      req: { url?: string },
+                      res: {
+                        statusCode: number;
+                        setHeader: (k: string, v: string) => void;
+                        end: (body: string) => void;
+                      },
+                      next: () => void
+                    ) => void
+                  ) => void;
+                };
+              }) {
+                server.middlewares.use((req, res, next) => {
+                  const rawUrl = req.url || '';
+                  const pathname = rawUrl.split('?')[0];
+                  if (pathname === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                    res.setHeader('Cache-Control', 'no-store');
+                    res.end('export default function registerDevSW() {}\n');
+                    return;
+                  }
+                  if (pathname === '/dev-sw.js') {
+                    res.statusCode = 200;
+                    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                    res.setHeader('Cache-Control', 'no-store');
+                    res.end(`self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+  })());
+});
+`);
+                    return;
+                  }
+                  next();
+                });
+              },
+            },
+          ]
+        : []),
       react(),
       tailwindcss(),
       VitePWA({
@@ -18,6 +71,7 @@ export default defineConfig(() => {
           id: '/?pwa=13',
           name: 'Rivera V/S Player',
           short_name: 'Rivera V/S',
+          lang: 'pt-BR',
           description:
             'Estúdio prático para shows ao vivo e ensaios com controle de Pitch, BPM e volumes L/R independentes.',
           theme_color: '#000000',
@@ -52,10 +106,11 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/privacy\.html$/, /^\/site\.html$/],
           dontCacheBustURLsMatching: /assets\/.*-[^/]+\.(js|css|woff2)$/i,
           ignoreURLParametersMatching: [/^utm_/, /^fbclid$/, /^pwa$/, /^install$/],
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mp4}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mp4,jpg,jpeg,webp}'],
+          globIgnores: ['assets/aistudio/*.jpg', 'src/assets/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -83,7 +138,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: false,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
           navigateFallback: 'index.html',
         },
@@ -112,7 +167,19 @@ export default defineConfig(() => {
         '@': path.resolve(import.meta.dirname, '.'),
       },
     },
+    css: {
+      lightningcss: {
+        targets: {
+          chrome: 109 << 16,
+          firefox: 115 << 16,
+          safari: 15 << 16,
+        },
+      },
+    },
     build: {
+      target: ['es2020', 'chrome109', 'firefox115', 'safari15'],
+      cssTarget: ['chrome109', 'firefox115', 'safari15'],
+      cssMinify: 'lightningcss' as const,
       rolldownOptions: {
         input: {
           main: path.resolve(import.meta.dirname, 'index.html'),

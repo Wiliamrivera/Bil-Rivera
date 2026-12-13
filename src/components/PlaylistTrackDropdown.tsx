@@ -206,7 +206,7 @@ export const PlaylistTrackDropdown: React.FC<PlaylistTrackDropdownProps> = React
                       onSelectTrack(tr.id);
                       setIsOpen(false);
                     }}
-                    className={`min-h-[50px] px-2.5 py-2 flex items-center gap-2 transition-transform select-none cursor-pointer ${
+                    className={`${draggingId ? '' : 'perf-list-row '}min-h-[50px] px-2.5 py-2 flex items-center gap-2 transition-transform select-none cursor-pointer ${
                       isHeld
                         ? 'relative z-10 bg-amber-500/20 border-y border-amber-500 dark:border-amber-400 scale-[1.01] shadow-lg'
                         : isSelected

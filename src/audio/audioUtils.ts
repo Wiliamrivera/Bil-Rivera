@@ -33,14 +33,17 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
     this.loopASample = 0;
     this.loopBSample = 0;
 
-    this.overlapLen = 1024;
-    this.splicePeriod = 2560;
-    this.seekHalf = 768;
-    this.corrLen = 1024;
+    // Phase-locked WSOLA tuning: 24ms Hann overlap, 13.3ms drift trigger, directional anti-self-match search
+    this.overlapLen = 1152;
+    this.driftTrigger = 640;
+    this.seekHalf = 440;
+    this.minJump = 192;
+    this.tplLen = 192; // 768 samples at stride 4
+    this.tpl = new Float32Array(192);
 
     this.spliceCounter = 0;
     this.xfadePos = -1;
-    this.xfadeTotal = 1024;
+    this.xfadeTotal = 1152;
     this.xfadePitchStep = 1;
 
     this.wasBypassed = true;
@@ -84,18 +87,26 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
         this.playPos = start;
         this.readPos = start;
         this.oldReadPos = start;
-        this.isPlaying = false;
-        this.xfadePos = -1;
-        this.spliceCounter = 0;
-        this.bypassFade = 0;
+        if (typeof msg.speed === 'number') this.targetSpeed = Math.max(0.25, Math.min(2.5, msg.speed));
+        if (typeof msg.semitones === 'number') this.targetSemitones = Math.max(-12, Math.min(12, msg.semitones));
         this.speed = this.targetSpeed;
         this.semitones = this.targetSemitones;
         this.wasBypassed = Math.abs(this.speed - 1) < 0.0002 && Math.abs(this.semitones) < 0.001;
+        this.xfadePos = -1;
+        this.spliceCounter = 0;
+        this.bypassFade = 0;
         this.pauseFade = 0;
         this.pauseAfterFade = false;
         this.pendingSeekAfterPause = -1;
         this.seekXfade = 0;
         this.endedSent = false;
+        if (msg.autoPlay && this.srcLen > 1) {
+          this.fadeInTotal = msg.quickFade ? 192 : 384;
+          this.fadeInSamples = this.fadeInTotal;
+          this.isPlaying = true;
+        } else {
+          this.isPlaying = false;
+        }
       } else if (msg.type === 'stageNext') {
         if (msg.id && msg.ch0 && msg.id !== this.activeId) {
           this.nextId = msg.id;
@@ -164,14 +175,14 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
         this.pauseAfterFade = false;
         this.pendingSeekAfterPause = -1;
         this.seekXfade = 0;
-        this.fadeInTotal = 384;
-        this.fadeInSamples = 384;
+        this.fadeInTotal = msg.quickFade ? 192 : 384;
+        this.fadeInSamples = this.fadeInTotal;
         this.endedSent = false;
         this.isPlaying = true;
       } else if (msg.type === 'pause') {
         const hasSeek = typeof msg.seekSample === 'number' && this.srcLen > 0;
         const seekTarget = hasSeek ? Math.max(0, Math.min(this.srcLen - 1, msg.seekSample)) : -1;
-        if (this.isPlaying && this.ch0 && this.srcLen > 1 && !this.pauseAfterFade) {
+        if (this.isPlaying && this.ch0 && this.srcLen > 1 && !this.pauseAfterFade && !msg.immediate) {
           this.pauseFadeTotal = 384;
           this.pauseFade = 384;
           this.pauseAfterFade = true;
@@ -235,7 +246,7 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
     if (len <= 0) return 0;
     if (pos <= 0) return buf[0];
     if (pos >= len - 1) return buf[len - 1];
-    const i1 = Math.floor(pos);
+    const i1 = pos | 0;
     const t = pos - i1;
     if (t < 1e-5) return buf[i1];
     const i0 = i1 > 0 ? i1 - 1 : 0;
@@ -251,56 +262,111 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
     return ((c3 * t + c2) * t + c1) * t + y1;
   }
 
-  scoreCand(candCenter, oldPos, pitchStep, stride) {
+  scoreFast(cand, tplLen, stepPitch, candStride) {
     const c0 = this.ch0;
     const c1 = this.ch1;
+    const tpl = this.tpl;
     const len = this.srcLen;
     let dot = 0;
     let normB = 1e-9;
-    let normA = 1e-9;
-    for (let k = 0; k < this.corrLen; k += stride) {
-      const idxA = Math.floor(oldPos + k * pitchStep);
-      const idxB = Math.floor(candCenter + k * pitchStep);
-      if (idxA < 0 || idxA >= len || idxB < 0 || idxB >= len) break;
-      const a0 = c0[idxA];
-      const a1 = c1[idxA];
-      const b0 = c0[idxB];
-      const b1 = c1[idxB];
-      dot += a0 * b0 + a1 * b1;
-      normA += a0 * a0 + a1 * a1;
-      normB += b0 * b0 + b1 * b1;
+    let pos = cand;
+    const inc = candStride * stepPitch;
+    for (let k = 0; k < tplLen; k += candStride) {
+      const idx = pos | 0;
+      if (idx < 0 || idx >= len) break;
+      const b = c0[idx] + c1[idx];
+      dot += tpl[k] * b;
+      normB += b * b;
+      pos += inc;
     }
-    if (normA < 1e-6 && normB < 1e-6) return 0.99;
-    if (normA < 1e-7 || normB < 1e-7) return -1;
-    return dot / Math.sqrt(normA * normB);
+    if (normB < 1e-7) return -1;
+    return dot >= 0 ? (dot * dot) / normB : -(dot * dot) / normB;
   }
 
-  findBestAnchor(targetCenter, oldPos, pitchStep) {
-    const maxSafe = Math.max(0, this.srcLen - Math.ceil(this.overlapLen * pitchStep) - 4);
-    const minC = Math.max(0, Math.floor(targetCenter - this.seekHalf));
-    const maxC = Math.min(maxSafe, Math.floor(targetCenter + this.seekHalf));
-    if (maxC <= minC) return Math.max(0, Math.min(maxSafe, targetCenter));
+  findBestAnchor(playPos, oldPos, pitchStep) {
+    const drift = oldPos - playPos;
+    const targetCenter = drift > 0 ? playPos - 224 : playPos + 224;
+    const maxSafe = Math.max(0, this.srcLen - Math.ceil(this.overlapLen * pitchStep) - 8);
+    let minC = Math.max(0, Math.floor(targetCenter - this.seekHalf));
+    let maxC = Math.min(maxSafe, Math.floor(targetCenter + this.seekHalf));
+
+    // Strictly exclude oldPos region so WSOLA never picks zero-shift self-correlation
+    if (drift > 0) {
+      const upperAllowed = Math.floor(oldPos - this.minJump);
+      if (upperAllowed >= 0) {
+        maxC = Math.min(maxC, upperAllowed);
+        if (minC > maxC) minC = Math.max(0, maxC - this.seekHalf);
+      }
+    } else {
+      const lowerAllowed = Math.ceil(oldPos + this.minJump);
+      if (lowerAllowed <= maxSafe) {
+        minC = Math.max(minC, lowerAllowed);
+        if (maxC < minC) maxC = Math.min(maxSafe, minC + this.seekHalf);
+      }
+    }
+
+    if (maxC <= minC) return Math.max(0, Math.min(maxSafe, Math.round(targetCenter)));
+
+    // Build mono template once (192 taps spanning 768 samples)
+    const c0 = this.ch0;
+    const c1 = this.ch1;
+    const tpl = this.tpl;
+    const len = this.srcLen;
+    const tplLen = this.tplLen;
+    const stepPitch = 4 * pitchStep;
+    let normA = 0;
+    let pA = oldPos;
+    for (let k = 0; k < tplLen; k++) {
+      const idxA = pA | 0;
+      if (idxA >= 0 && idxA < len) {
+        const a = c0[idxA] + c1[idxA];
+        tpl[k] = a;
+        normA += a * a;
+      } else {
+        tpl[k] = 0;
+      }
+      pA += stepPitch;
+    }
+
+    // Silence fast-path: jump cleanly to exact targetCenter
+    if (normA < 1e-6) {
+      return Math.max(minC, Math.min(maxC, Math.round(targetCenter)));
+    }
 
     let bestPos = Math.max(minC, Math.min(maxC, Math.round(targetCenter)));
-    let bestScore = -1e12;
+    let bestScore = -1e18;
 
-    for (let cand = minC; cand <= maxC; cand += 12) {
-      const s = this.scoreCand(cand, oldPos, pitchStep, 12);
+    // Coarse scan (stride 4 in tpl = 16-sample step, ~55 candidates)
+    for (let cand = minC; cand <= maxC; cand += 14) {
+      const s = this.scoreFast(cand, tplLen, stepPitch, 4);
       if (s > bestScore) {
         bestScore = s;
         bestPos = cand;
       }
     }
 
-    const fMin = Math.max(minC, bestPos - 11);
-    const fMax = Math.min(maxC, bestPos + 11);
-    for (let cand = fMin; cand <= fMax; cand++) {
-      const s = this.scoreCand(cand, oldPos, pitchStep, 6);
+    // Fine scan around coarse peak
+    const fMin = Math.max(minC, bestPos - 13);
+    const fMax = Math.min(maxC, bestPos + 13);
+    for (let cand = fMin; cand <= fMax; cand += 2) {
+      const s = this.scoreFast(cand, tplLen, stepPitch, 2);
       if (s > bestScore) {
         bestScore = s;
         bestPos = cand;
       }
     }
+
+    // Exact sample polish (+/- 2 samples)
+    const pMin = Math.max(minC, bestPos - 2);
+    const pMax = Math.min(maxC, bestPos + 2);
+    for (let cand = pMin; cand <= pMax; cand++) {
+      const s = this.scoreFast(cand, tplLen, stepPitch, 2);
+      if (s > bestScore) {
+        bestScore = s;
+        bestPos = cand;
+      }
+    }
+
     return bestPos;
   }
 
@@ -475,16 +541,14 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
           this.spliceCounter = 0;
         }
 
-        // Trigger phase-locked WSOLA splice when read cursor drifts from timeline
-        if (this.xfadePos < 0 && this.spliceCounter >= this.splicePeriod) {
+        // Trigger directional phase-locked WSOLA splice only when drift exceeds threshold
+        if (this.xfadePos < 0 && Math.abs(this.readPos - this.playPos) >= this.driftTrigger) {
+          this.oldReadPos = this.readPos;
+          this.xfadePitchStep = pitchStep;
+          this.readPos = this.findBestAnchor(this.playPos, this.oldReadPos, pitchStep);
+          this.xfadeTotal = this.overlapLen;
+          this.xfadePos = 0;
           this.spliceCounter = 0;
-          if (Math.abs(this.readPos - this.playPos) >= 48) {
-            this.oldReadPos = this.readPos;
-            this.xfadePitchStep = pitchStep;
-            this.readPos = this.findBestAnchor(this.playPos, this.oldReadPos, pitchStep);
-            this.xfadeTotal = this.overlapLen;
-            this.xfadePos = 0;
-          }
         }
 
         if (isExactPitch && Math.abs(this.readPos - Math.round(this.readPos)) < 1e-4) {
@@ -562,8 +626,8 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
         s1 *= pGain;
         if (!Number.isFinite(s0)) s0 = 0;
         if (!Number.isFinite(s1)) s1 = 0;
-        out0[i] = Math.max(-0.999, Math.min(0.999, s0));
-        if (out1) out1[i] = Math.max(-0.999, Math.min(0.999, s1));
+        out0[i] = Math.max(-1, Math.min(1, s0));
+        if (out1) out1[i] = Math.max(-1, Math.min(1, s1));
         this.pauseFade--;
         if (this.pauseFade <= 0) {
           this.pauseAfterFade = false;
@@ -585,13 +649,15 @@ class RiveraPitchShifterProcessor extends AudioWorkletProcessor {
         continue;
       }
 
-      // Transparent C1 soft-ceiling limiter (> 0.985) + NaN guard so DAC never clips
+      // Bit-accurate pass-through up to 0.9985 (zero coloration on commercial masters); safety protection only on overshoots
       if (!Number.isFinite(s0)) s0 = 0;
       if (!Number.isFinite(s1)) s1 = 0;
-      if (s0 > 0.985) s0 = 0.985 + Math.tanh((s0 - 0.985) / 0.014) * 0.014;
-      else if (s0 < -0.985) s0 = -0.985 + Math.tanh((s0 + 0.985) / 0.014) * 0.014;
-      if (s1 > 0.985) s1 = 0.985 + Math.tanh((s1 - 0.985) / 0.014) * 0.014;
-      else if (s1 < -0.985) s1 = -0.985 + Math.tanh((s1 + 0.985) / 0.014) * 0.014;
+      if (!isNaturalRatio) {
+        if (s0 > 0.9985) s0 = 0.9985 + Math.tanh((s0 - 0.9985) / 0.0014) * 0.0014;
+        else if (s0 < -0.9985) s0 = -0.9985 + Math.tanh((s0 + 0.9985) / 0.0014) * 0.0014;
+        if (s1 > 0.9985) s1 = 0.9985 + Math.tanh((s1 - 0.9985) / 0.0014) * 0.0014;
+        else if (s1 < -0.9985) s1 = -0.9985 + Math.tanh((s1 + 0.9985) / 0.0014) * 0.0014;
+      }
 
       out0[i] = s0;
       if (out1) out1[i] = s1;
@@ -645,10 +711,7 @@ export function extractWaveformPeaks(buffer: AudioBuffer, bucketCount = 640): Fl
   return peaks;
 }
 
-/**
- * Fast onset-autocorrelation BPM & downbeat offset detector.
- */
-export function detectBpmAndOffset(buffer: AudioBuffer): { bpm: number; beatOffset: number } {
+function computeBpmCoreSetup(buffer: AudioBuffer) {
   const sr = buffer.sampleRate;
   const data = buffer.getChannelData(0);
   const envRate = 200; // 5ms resolution
@@ -657,7 +720,7 @@ export function detectBpmAndOffset(buffer: AudioBuffer): { bpm: number; beatOffs
   const numFrames = Math.floor(maxSamples / hop);
 
   if (numFrames < envRate * 4) {
-    return { bpm: 120, beatOffset: 0 };
+    return null;
   }
 
   const energy = new Float32Array(numFrames);
@@ -677,28 +740,10 @@ export function detectBpmAndOffset(buffer: AudioBuffer): { bpm: number; beatOffs
     onset[i] = diff > 0 ? diff : 0;
   }
 
-  const minBpm = 65;
-  const maxBpm = 175;
-  let bestBpm = 110;
-  let bestScore = -1;
+  return { envRate, numFrames, onset };
+}
 
-  for (let bpm = minBpm; bpm <= maxBpm; bpm++) {
-    const lag = Math.round((60 / bpm) * envRate);
-    let score = 0;
-    const limit = numFrames - lag * 2;
-    for (let i = 0; i < limit; i++) {
-      score += onset[i] * (onset[i + lag] + 0.5 * onset[i + lag * 2]);
-    }
-    // Slight preference for typical musical tempo band 85-145 BPM to avoid octave errors
-    const tempoPrior = bpm >= 85 && bpm <= 145 ? 1.12 : 1.0;
-    const weighted = (score / Math.max(1, limit)) * tempoPrior;
-    if (weighted > bestScore) {
-      bestScore = weighted;
-      bestBpm = bpm;
-    }
-  }
-
-  // Find best phase offset within one beat period
+function finalizeBeatOffset(onset: Float32Array, numFrames: number, envRate: number, bestBpm: number) {
   const beatPeriodSec = 60 / bestBpm;
   const beatFrames = beatPeriodSec * envRate;
   let bestOffsetFrames = 0;
@@ -723,6 +768,76 @@ export function detectBpmAndOffset(buffer: AudioBuffer): { bpm: number; beatOffs
     bpm: bestBpm,
     beatOffset: Number((bestOffsetFrames / envRate).toFixed(3)),
   };
+}
+
+function scoreBpmCandidate(onset: Float32Array, numFrames: number, envRate: number, bpm: number): number {
+  const lag = Math.round((60 / bpm) * envRate);
+  let score = 0;
+  const limit = numFrames - lag * 2;
+  for (let i = 0; i < limit; i++) {
+    score += onset[i] * (onset[i + lag] + 0.5 * onset[i + lag * 2]);
+  }
+  const tempoPrior = bpm >= 85 && bpm <= 145 ? 1.12 : 1.0;
+  return (score / Math.max(1, limit)) * tempoPrior;
+}
+
+/**
+ * Fast onset-autocorrelation BPM & downbeat offset detector.
+ */
+export function detectBpmAndOffset(buffer: AudioBuffer): { bpm: number; beatOffset: number } {
+  const setup = computeBpmCoreSetup(buffer);
+  if (!setup) {
+    return { bpm: 120, beatOffset: 0 };
+  }
+
+  const { envRate, numFrames, onset } = setup;
+  let bestBpm = 110;
+  let bestScore = -1;
+
+  for (let bpm = 65; bpm <= 175; bpm++) {
+    const weighted = scoreBpmCandidate(onset, numFrames, envRate, bpm);
+    if (weighted > bestScore) {
+      bestScore = weighted;
+      bestBpm = bpm;
+    }
+  }
+
+  return finalizeBeatOffset(onset, numFrames, envRate, bestBpm);
+}
+
+/**
+ * Chunked async version of BPM & downbeat offset detection that yields periodically
+ * so weak Android CPUs never hit >50ms UI long-tasks during track import.
+ */
+export async function detectBpmAndOffsetAsync(
+  buffer: AudioBuffer
+): Promise<{ bpm: number; beatOffset: number }> {
+  const setup = computeBpmCoreSetup(buffer);
+  if (!setup) {
+    return { bpm: 120, beatOffset: 0 };
+  }
+
+  const { envRate, numFrames, onset } = setup;
+  const yieldToMain = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+  await yieldToMain();
+
+  let bestBpm = 110;
+  let bestScore = -1;
+  let iter = 0;
+
+  for (let bpm = 65; bpm <= 175; bpm++) {
+    const weighted = scoreBpmCandidate(onset, numFrames, envRate, bpm);
+    if (weighted > bestScore) {
+      bestScore = weighted;
+      bestBpm = bpm;
+    }
+    iter++;
+    if (iter % 12 === 0) {
+      await yieldToMain();
+    }
+  }
+
+  return finalizeBeatOffset(onset, numFrames, envRate, bestBpm);
 }
 
 function writeWavHeader(
@@ -753,10 +868,13 @@ function writeWavHeader(
   view.setUint32(40, dataSize, true);
 }
 
-function softLimitSample(s: number): number {
+function softLimitSample(s: number, bypassLimiter: boolean): number {
   if (!Number.isFinite(s)) return 0;
-  if (s > 0.985) return 0.985 + Math.tanh((s - 0.985) / 0.014) * 0.014;
-  if (s < -0.985) return -0.985 + Math.tanh((s + 0.985) / 0.014) * 0.014;
+  if (bypassLimiter) {
+    return Math.max(-1, Math.min(1, s));
+  }
+  if (s > 0.9985) return 0.9985 + Math.tanh((s - 0.9985) / 0.0014) * 0.0014;
+  if (s < -0.9985) return -0.9985 + Math.tanh((s + 0.9985) / 0.0014) * 0.0014;
   return s;
 }
 
@@ -764,7 +882,7 @@ function cubicReadAt(buf: Float32Array, srcLen: number, pos: number): number {
   if (srcLen <= 0) return 0;
   if (pos <= 0) return buf[0];
   if (pos >= srcLen - 1) return buf[srcLen - 1];
-  const i1 = Math.floor(pos);
+  const i1 = pos | 0;
   const t = pos - i1;
   if (t < 1e-5) return buf[i1];
   const i0 = i1 > 0 ? i1 - 1 : 0;
@@ -780,67 +898,111 @@ function cubicReadAt(buf: Float32Array, srcLen: number, pos: number): number {
   return ((c3 * t + c2) * t + c1) * t + y1;
 }
 
-function scoreWsolaCandidate(
+function scoreWsolaFast(
   ch0: Float32Array,
   ch1: Float32Array,
   srcLen: number,
-  candCenter: number,
-  oldPos: number,
-  pitchStep: number,
-  corrLen: number,
-  stride: number
+  tpl: Float32Array,
+  tplLen: number,
+  cand: number,
+  stepPitch: number,
+  candStride: number
 ): number {
   let dot = 0;
-  let normA = 1e-9;
   let normB = 1e-9;
-  for (let k = 0; k < corrLen; k += stride) {
-    const idxA = Math.floor(oldPos + k * pitchStep);
-    const idxB = Math.floor(candCenter + k * pitchStep);
-    if (idxA < 0 || idxA >= srcLen || idxB < 0 || idxB >= srcLen) break;
-    const a0 = ch0[idxA];
-    const a1 = ch1[idxA];
-    const b0 = ch0[idxB];
-    const b1 = ch1[idxB];
-    dot += a0 * b0 + a1 * b1;
-    normA += a0 * a0 + a1 * a1;
-    normB += b0 * b0 + b1 * b1;
+  let pos = cand;
+  const inc = candStride * stepPitch;
+  for (let k = 0; k < tplLen; k += candStride) {
+    const idx = pos | 0;
+    if (idx < 0 || idx >= srcLen) break;
+    const b = ch0[idx] + ch1[idx];
+    dot += tpl[k] * b;
+    normB += b * b;
+    pos += inc;
   }
-  if (normA < 1e-6 && normB < 1e-6) return 0.99;
-  if (normA < 1e-7 || normB < 1e-7) return -1;
-  return dot / Math.sqrt(normA * normB);
+  if (normB < 1e-7) return -1;
+  return dot >= 0 ? (dot * dot) / normB : -(dot * dot) / normB;
 }
 
 function findBestWsolaAnchor(
   ch0: Float32Array,
   ch1: Float32Array,
   srcLen: number,
-  targetCenter: number,
+  tpl: Float32Array,
+  playPos: number,
   oldPos: number,
   pitchStep: number,
   overlapLen: number,
   seekHalf: number,
-  corrLen: number
+  minJump: number
 ): number {
-  const maxSafe = Math.max(0, srcLen - Math.ceil(overlapLen * pitchStep) - 4);
-  const minC = Math.max(0, Math.floor(targetCenter - seekHalf));
-  const maxC = Math.min(maxSafe, Math.floor(targetCenter + seekHalf));
-  if (maxC <= minC) return Math.max(0, Math.min(maxSafe, targetCenter));
+  const drift = oldPos - playPos;
+  const targetCenter = drift > 0 ? playPos - 224 : playPos + 224;
+  const maxSafe = Math.max(0, srcLen - Math.ceil(overlapLen * pitchStep) - 8);
+  let minC = Math.max(0, Math.floor(targetCenter - seekHalf));
+  let maxC = Math.min(maxSafe, Math.floor(targetCenter + seekHalf));
+
+  if (drift > 0) {
+    const upperAllowed = Math.floor(oldPos - minJump);
+    if (upperAllowed >= 0) {
+      maxC = Math.min(maxC, upperAllowed);
+      if (minC > maxC) minC = Math.max(0, maxC - seekHalf);
+    }
+  } else {
+    const lowerAllowed = Math.ceil(oldPos + minJump);
+    if (lowerAllowed <= maxSafe) {
+      minC = Math.max(minC, lowerAllowed);
+      if (maxC < minC) maxC = Math.min(maxSafe, minC + seekHalf);
+    }
+  }
+
+  if (maxC <= minC) return Math.max(0, Math.min(maxSafe, Math.round(targetCenter)));
+
+  const tplLen = tpl.length;
+  const stepPitch = 4 * pitchStep;
+  let normA = 0;
+  let pA = oldPos;
+  for (let k = 0; k < tplLen; k++) {
+    const idxA = pA | 0;
+    if (idxA >= 0 && idxA < srcLen) {
+      const a = ch0[idxA] + ch1[idxA];
+      tpl[k] = a;
+      normA += a * a;
+    } else {
+      tpl[k] = 0;
+    }
+    pA += stepPitch;
+  }
+
+  if (normA < 1e-6) {
+    return Math.max(minC, Math.min(maxC, Math.round(targetCenter)));
+  }
 
   let bestPos = Math.max(minC, Math.min(maxC, Math.round(targetCenter)));
-  let bestScore = -1e12;
+  let bestScore = -1e18;
 
-  for (let cand = minC; cand <= maxC; cand += 12) {
-    const s = scoreWsolaCandidate(ch0, ch1, srcLen, cand, oldPos, pitchStep, corrLen, 12);
+  for (let cand = minC; cand <= maxC; cand += 14) {
+    const s = scoreWsolaFast(ch0, ch1, srcLen, tpl, tplLen, cand, stepPitch, 4);
     if (s > bestScore) {
       bestScore = s;
       bestPos = cand;
     }
   }
 
-  const fMin = Math.max(minC, bestPos - 11);
-  const fMax = Math.min(maxC, bestPos + 11);
-  for (let cand = fMin; cand <= fMax; cand++) {
-    const s = scoreWsolaCandidate(ch0, ch1, srcLen, cand, oldPos, pitchStep, corrLen, 6);
+  const fMin = Math.max(minC, bestPos - 13);
+  const fMax = Math.min(maxC, bestPos + 13);
+  for (let cand = fMin; cand <= fMax; cand += 2) {
+    const s = scoreWsolaFast(ch0, ch1, srcLen, tpl, tplLen, cand, stepPitch, 2);
+    if (s > bestScore) {
+      bestScore = s;
+      bestPos = cand;
+    }
+  }
+
+  const pMin = Math.max(minC, bestPos - 2);
+  const pMax = Math.min(maxC, bestPos + 2);
+  for (let cand = pMin; cand <= pMax; cand++) {
+    const s = scoreWsolaFast(ch0, ch1, srcLen, tpl, tplLen, cand, stepPitch, 2);
     if (s > bestScore) {
       bestScore = s;
       bestPos = cand;
@@ -848,6 +1010,9 @@ function findBestWsolaAnchor(
   }
   return bestPos;
 }
+
+const IS_LITTLE_ENDIAN =
+  new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
 
 /**
  * Encode an AudioBuffer into a 16-bit PCM WAV Blob.
@@ -864,15 +1029,29 @@ export function audioBufferToWavBlob(buffer: AudioBuffer): Blob {
 
   const ch0 = buffer.getChannelData(0);
   const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
-  let offset = 44;
-  for (let i = 0; i < numFrames; i++) {
-    const s0 = Math.max(-1, Math.min(1, ch0[i]));
-    view.setInt16(offset, s0 < 0 ? s0 * 0x8000 : s0 * 0x7fff, true);
-    offset += 2;
-    if (numChannels > 1) {
-      const s1 = Math.max(-1, Math.min(1, ch1[i]));
-      view.setInt16(offset, s1 < 0 ? s1 * 0x8000 : s1 * 0x7fff, true);
+
+  if (IS_LITTLE_ENDIAN) {
+    const pcm16 = new Int16Array(arrayBuffer, 44, numFrames * numChannels);
+    let sampleIdx = 0;
+    for (let i = 0; i < numFrames; i++) {
+      const s0 = ch0[i] > 1 ? 1 : ch0[i] < -1 ? -1 : ch0[i];
+      pcm16[sampleIdx++] = s0 < 0 ? s0 * 0x8000 : s0 * 0x7fff;
+      if (numChannels > 1) {
+        const s1 = ch1[i] > 1 ? 1 : ch1[i] < -1 ? -1 : ch1[i];
+        pcm16[sampleIdx++] = s1 < 0 ? s1 * 0x8000 : s1 * 0x7fff;
+      }
+    }
+  } else {
+    let offset = 44;
+    for (let i = 0; i < numFrames; i++) {
+      const s0 = Math.max(-1, Math.min(1, ch0[i]));
+      view.setInt16(offset, s0 < 0 ? s0 * 0x8000 : s0 * 0x7fff, true);
       offset += 2;
+      if (numChannels > 1) {
+        const s1 = Math.max(-1, Math.min(1, ch1[i]));
+        view.setInt16(offset, s1 < 0 ? s1 * 0x8000 : s1 * 0x7fff, true);
+        offset += 2;
+      }
     }
   }
 
@@ -922,6 +1101,7 @@ export async function exportTrackAudioToWav({
   const blockAlign = numChannels * 2;
   const arrayBuffer = new ArrayBuffer(44 + maxFrames * blockAlign);
   const view = new DataView(arrayBuffer);
+  const pcm16 = IS_LITTLE_ENDIAN ? new Int16Array(arrayBuffer, 44, maxFrames * numChannels) : null;
 
   writeWavHeader(view, numChannels, sr, maxFrames * blockAlign);
 
@@ -929,20 +1109,29 @@ export async function exportTrackAudioToWav({
 
   let writtenFrames = 0;
   let byteOffset = 44;
+  let pcmIdx = 0;
+  const skipLimiter = isBypass && volL <= 1.0001 && volR <= 1.0001;
 
   const writeStereoFrame = (raw0: number, raw1: number) => {
     const scaledL = raw0 * volL;
     const scaledR = raw1 * volR;
-    const final0 = Math.max(-1, Math.min(1, softLimitSample(swapLR ? scaledR : scaledL)));
-    const final1 = Math.max(-1, Math.min(1, softLimitSample(swapLR ? scaledL : scaledR)));
-    view.setInt16(byteOffset, final0 < 0 ? final0 * 0x8000 : final0 * 0x7fff, true);
-    view.setInt16(byteOffset + 2, final1 < 0 ? final1 * 0x8000 : final1 * 0x7fff, true);
-    byteOffset += 4;
+    const final0 = softLimitSample(swapLR ? scaledR : scaledL, skipLimiter);
+    const final1 = softLimitSample(swapLR ? scaledL : scaledR, skipLimiter);
+    const q0 = final0 < 0 ? final0 * 0x8000 : final0 * 0x7fff;
+    const q1 = final1 < 0 ? final1 * 0x8000 : final1 * 0x7fff;
+    if (pcm16) {
+      pcm16[pcmIdx++] = q0;
+      pcm16[pcmIdx++] = q1;
+    } else {
+      view.setInt16(byteOffset, q0, true);
+      view.setInt16(byteOffset + 2, q1, true);
+      byteOffset += 4;
+    }
     writtenFrames++;
   };
 
   if (isBypass) {
-    const chunk = 131072;
+    const chunk = 65536;
     for (let i = 0; i < srcLen; i++) {
       writeStereoFrame(ch0[i], ch1[i]);
       if (i > 0 && i % chunk === 0) {
@@ -951,39 +1140,37 @@ export async function exportTrackAudioToWav({
       }
     }
   } else {
-    const overlapLen = 1024;
-    const splicePeriod = 2560;
-    const seekHalf = 768;
-    const corrLen = 1024;
+    const overlapLen = 1152;
+    const driftTrigger = 640;
+    const seekHalf = 440;
+    const minJump = 192;
+    const tpl = new Float32Array(192);
 
     let playPos = 0;
     let readPos = 0;
     let oldReadPos = 0;
-    let spliceCounter = 0;
     let xfadePos = -1;
     const xfadeTotal = overlapLen;
     let xfadePitchStep = pitchRatio;
-    const chunk = 65536;
+    const chunk = 24576;
 
     while (playPos < srcLen - 1 && writtenFrames < maxFrames) {
-      if (xfadePos < 0 && spliceCounter >= splicePeriod) {
-        spliceCounter = 0;
-        if (Math.abs(readPos - playPos) >= 48) {
-          oldReadPos = readPos;
-          xfadePitchStep = pitchRatio;
-          readPos = findBestWsolaAnchor(
-            ch0,
-            ch1,
-            srcLen,
-            playPos,
-            oldReadPos,
-            pitchRatio,
-            overlapLen,
-            seekHalf,
-            corrLen
-          );
-          xfadePos = 0;
-        }
+      if (xfadePos < 0 && Math.abs(readPos - playPos) >= driftTrigger) {
+        oldReadPos = readPos;
+        xfadePitchStep = pitchRatio;
+        readPos = findBestWsolaAnchor(
+          ch0,
+          ch1,
+          srcLen,
+          tpl,
+          playPos,
+          oldReadPos,
+          pitchRatio,
+          overlapLen,
+          seekHalf,
+          minJump
+        );
+        xfadePos = 0;
       }
 
       let s0: number;
@@ -1024,7 +1211,6 @@ export async function exportTrackAudioToWav({
       writeStereoFrame(s0, s1);
       readPos += pitchRatio;
       playPos += clampedSpeed;
-      spliceCounter++;
 
       if (writtenFrames % chunk === 0) {
         onProgress?.(Math.min(0.99, playPos / srcLen));

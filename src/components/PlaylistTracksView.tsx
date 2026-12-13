@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import {
   ArrowDownAZ,
   ArrowLeft,
@@ -35,7 +35,6 @@ interface PlaylistTracksViewProps {
   onRequestDeleteTrack: (track: PracticeTrack) => void;
   onUploadTracks?: () => void;
   onPrewarmTrack?: (trackId: string) => void;
-  onPrefetchTracks?: (trackIds: string[]) => () => void;
 }
 
 export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(({
@@ -56,12 +55,10 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
   onRequestDeleteTrack,
   onUploadTracks,
   onPrewarmTrack,
-  onPrefetchTracks,
 }) => {
   const {
     draggingId,
     displayTracks,
-    rowRefs,
     registerRowRef,
     startHold,
     clearHoldTimer,
@@ -71,64 +68,6 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
     isActive: true,
     onReorderTracks,
   });
-
-  const visibleTrackIdsRef = useRef<Set<string>>(new Set());
-  const visiblePrefetchCancelRef = useRef<(() => void) | null>(null);
-  const visiblePrefetchTimerRef = useRef<number | null>(null);
-  const onPrefetchTracksRef = useRef(onPrefetchTracks);
-  onPrefetchTracksRef.current = onPrefetchTracks;
-
-  // Pre-decode visible rows when scrolling through large playlists (e.g. "Todas as Músicas")
-  useEffect(() => {
-    if (typeof IntersectionObserver === 'undefined' || !onPrefetchTracksRef.current) return;
-    visibleTrackIdsRef.current.clear();
-
-    const scheduleVisiblePrefetch = () => {
-      if (visiblePrefetchTimerRef.current !== null) {
-        window.clearTimeout(visiblePrefetchTimerRef.current);
-      }
-      visiblePrefetchTimerRef.current = window.setTimeout(() => {
-        visiblePrefetchTimerRef.current = null;
-        visiblePrefetchCancelRef.current?.();
-        const visible = Array.from(visibleTrackIdsRef.current);
-        if (visible.length > 0 && onPrefetchTracksRef.current) {
-          visiblePrefetchCancelRef.current = onPrefetchTracksRef.current(visible.slice(0, 8));
-        }
-      }, 140);
-    };
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        let changed = false;
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.trackId;
-          if (!id) continue;
-          if (entry.isIntersecting) {
-            if (!visibleTrackIdsRef.current.has(id)) {
-              visibleTrackIdsRef.current.add(id);
-              changed = true;
-            }
-          } else if (visibleTrackIdsRef.current.delete(id)) {
-            changed = true;
-          }
-        }
-        if (changed) scheduleVisiblePrefetch();
-      },
-      { threshold: 0.1 }
-    );
-
-    rowRefs.current.forEach((el) => observer.observe(el));
-
-    return () => {
-      observer.disconnect();
-      if (visiblePrefetchTimerRef.current !== null) {
-        window.clearTimeout(visiblePrefetchTimerRef.current);
-        visiblePrefetchTimerRef.current = null;
-      }
-      visiblePrefetchCancelRef.current?.();
-      visiblePrefetchCancelRef.current = null;
-    };
-  }, [rowRefs, tracks]);
 
   return (
     <div className="flex flex-col gap-3 max-w-2xl mx-auto">
@@ -246,7 +185,7 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
                     if (isDragBlockingClick()) return;
                     onSelectTrack(tr.id);
                   }}
-                  className={`min-h-[56px] px-3 py-2.5 flex items-center gap-2.5 transition-colors select-none cursor-pointer ${
+                  className={`${draggingId ? '' : 'perf-list-row '}min-h-[56px] px-3 py-2.5 flex items-center gap-2.5 transition-colors select-none cursor-pointer ${
                     isHeld
                       ? 'relative z-10 bg-amber-500/20 border-y border-amber-500 dark:border-amber-400 shadow-lg'
                       : isSelected

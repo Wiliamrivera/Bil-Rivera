@@ -363,7 +363,7 @@ export const PromoWebsiteView: React.FC<PromoWebsiteViewProps> = ({
     android: {
       name: 'Android (Celular e Tablet)',
       formatLabel: 'RiveraVSPlayer-Android.apk · RiveraVSPlayer-Android.aab',
-      requirements: 'Android 8.0+ · Armazenamento interno de áudios',
+      requirements: 'Android 7.0+ · Celulares, Tablets, Dobráveis e Chromebooks',
       summary: isPt
         ? 'Instale direto pelo APK offline no seu celular/tablet ou publique o App Bundle (.aab) assinado na Google Play Store. Importa MP3, WAV, M4A, FLAC e OGG direto da memória.'
         : 'Install directly via offline APK on phone/tablet or publish the signed App Bundle (.aab) to Google Play Store. Imports MP3, WAV, M4A, FLAC, and OGG from device storage.',
@@ -1187,20 +1187,34 @@ export const PromoWebsiteView: React.FC<PromoWebsiteViewProps> = ({
               ) : (
                 <>
                   {activePlatformDownloadUrl ? (
-                    <a
-                      href={activePlatformDownloadUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[46px] w-full px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F12] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <Download className="w-4 h-4 shrink-0" />
-                      <span>{activeDownload.ctaLabel}</span>
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    </a>
+                    <>
+                      <a
+                        href={activePlatformDownloadUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[46px] w-full px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F12] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>{activeDownload.ctaLabel}</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      </a>
+                      {selectedPlatform === 'android' && distributionLinks.androidAabUrl && (
+                        <a
+                          href={distributionLinks.androidAabUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[42px] w-full px-4 rounded-xl bg-[#161922] border border-zinc-700 hover:border-amber-500/60 text-xs sm:text-sm font-semibold text-zinc-100 flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Download className="w-4 h-4 shrink-0 text-amber-400" />
+                          <span>{isPt ? 'Baixar Pacote Play Store (.aab)' : 'Download Play Store Bundle (.aab)'}</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      )}
+                    </>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setShowReleasesConfig(true)}
+                      onClick={() => setShowReleasesConfig((v) => !v)}
                       className="min-h-[46px] w-full px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F12] text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
                     >
                       <Download className="w-4 h-4 shrink-0" />
@@ -1250,7 +1264,31 @@ export const PromoWebsiteView: React.FC<PromoWebsiteViewProps> = ({
                   </div>
 
                   {showReleasesConfig && (
-                    <form onSubmit={handleSaveReleasesUrl} className="pt-2 border-t border-zinc-800 flex flex-col gap-2">
+                    <form onSubmit={handleSaveReleasesUrl} className="pt-2 border-t border-zinc-800 flex flex-col gap-2.5">
+                      {!activePlatformDownloadUrl && (
+                        <div className="rounded-lg bg-[#12151C] border border-amber-500/30 p-3 text-[11px] text-zinc-300 leading-relaxed flex flex-col gap-1">
+                          <p className="font-semibold text-amber-300">
+                            {isPt
+                              ? 'Como baixar o .apk / .aab para Android no Windows:'
+                              : 'How to get Android .apk / .aab on Windows:'}
+                          </p>
+                          <p>
+                            {isPt
+                              ? '1. No Google AI Studio, clique em "Save to GitHub" para enviar o projeto ao seu GitHub.'
+                              : '1. In Google AI Studio, click "Save to GitHub" to push the project to your repository.'}
+                          </p>
+                          <p>
+                            {isPt
+                              ? '2. No GitHub, abra Actions → Build Multiplatform Offline Installers → Run workflow (ou Releases) para baixar RiveraVSPlayer-Android.apk e .aab.'
+                              : '2. On GitHub, open Actions → Build Multiplatform Offline Installers → Run workflow (or Releases) to download RiveraVSPlayer-Android.apk and .aab.'}
+                          </p>
+                          <p>
+                            {isPt
+                              ? '3. Cole a URL do seu repositório GitHub abaixo para ativar o download direto neste botão.'
+                              : '3. Paste your GitHub repository URL below to activate 1-click download here.'}
+                          </p>
+                        </div>
+                      )}
                       <label htmlFor="releases-url-input" className="text-[11px] text-zinc-400">
                         {isPt
                           ? 'Cole a URL do GitHub / Releases (ex: https://github.com/usuario/repo) ou link direto do .apk:'
