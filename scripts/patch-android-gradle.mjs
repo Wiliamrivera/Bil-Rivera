@@ -189,7 +189,7 @@ function patchAppBuildGradle(appBuildGradlePath) {
   if (!updated.includes('com.android.billingclient:billing') && /\bdependencies\s*\{/.test(updated)) {
     updated = updated.replace(
       /(\bdependencies\s*\{)/,
-      `$1\n    implementation 'com.android.billingclient:billing:7.1.1'`
+      `$1\n    implementation 'com.android.billingclient:billing:8.3.0'`
     );
   }
 
@@ -477,6 +477,7 @@ import com.android.billingclient.api.ProductDetails;
 import com.android.billingclient.api.Purchase;
 import com.android.billingclient.api.PurchasesUpdatedListener;
 import com.android.billingclient.api.QueryProductDetailsParams;
+import com.android.billingclient.api.QueryProductDetailsResult;
 import com.android.billingclient.api.QueryPurchasesParams;
 
 import org.json.JSONObject;
@@ -531,6 +532,7 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
             billingClient = BillingClient.newBuilder(activity.getApplicationContext())
                 .setListener(this)
                 .enablePendingPurchases(pendingParams)
+                .enableAutoServiceReconnection()
                 .build();
         } catch (Throwable ignored) {
             billingClient = null;
@@ -571,7 +573,7 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
 
         ensureConnected(() -> {
             ProductDetails details = cachedProductDetails;
-            if (details != null) {
+            if (details != null && getPrimaryOneTimeOffer(details) != null) {
                 launchBillingFlowWithDetails(details);
                 return;
             }
@@ -586,18 +588,24 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
                 .setProductList(productList)
                 .build();
 
-            billingClient.queryProductDetailsAsync(params, (billingResult, list) -> {
+            billingClient.queryProductDetailsAsync(params, (billingResult, queryResult) -> {
                 if (destroyed) return;
                 int code = billingResult.getResponseCode();
                 if (code != BillingClient.BillingResponseCode.OK) {
                     emitState("purchase", mapBillingErrorCode(code));
                     return;
                 }
+                List<ProductDetails> list =
+                    queryResult != null ? queryResult.getProductDetailsList() : null;
                 if (list == null || list.isEmpty()) {
                     emitState("purchase", "product_unavailable");
                     return;
                 }
                 ProductDetails found = list.get(0);
+                if (getPrimaryOneTimeOffer(found) == null) {
+                    emitState("purchase", "product_unavailable");
+                    return;
+                }
                 cacheProductDetails(found);
                 launchBillingFlowWithDetails(found);
             });
@@ -763,10 +771,24 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
         }
     }
 
+    private ProductDetails.OneTimePurchaseOfferDetails getPrimaryOneTimeOffer(ProductDetails details) {
+        if (details == null) return null;
+        List<ProductDetails.OneTimePurchaseOfferDetails> offers =
+            details.getOneTimePurchaseOfferDetailsList();
+        if (offers != null && !offers.isEmpty()) {
+            for (ProductDetails.OneTimePurchaseOfferDetails offer : offers) {
+                if (offer != null) {
+                    return offer;
+                }
+            }
+        }
+        return null;
+    }
+
     private void cacheProductDetails(ProductDetails details) {
         if (details == null) return;
         cachedProductDetails = details;
-        ProductDetails.OneTimePurchaseOfferDetails offer = details.getOneTimePurchaseOfferDetails();
+        ProductDetails.OneTimePurchaseOfferDetails offer = getPrimaryOneTimeOffer(details);
         if (offer != null) {
             prefs.edit()
                 .putString(KEY_FORMATTED_PRICE, offer.getFormattedPrice())
@@ -788,15 +810,22 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
             .setProductList(productList)
             .build();
 
-        billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+        billingClient.queryProductDetailsAsync(params, (billingResult, queryResult) -> {
             if (destroyed) return;
+            List<ProductDetails> productDetailsList =
+                queryResult != null ? queryResult.getProductDetailsList() : null;
             if (billingResult.getResponseCode() == BillingClient.BillingResponseCode.OK &&
                 productDetailsList != null && !productDetailsList.isEmpty()) {
-                cacheProductDetails(productDetailsList.get(0));
-                if (emitAfter) {
-                    emitState("refresh", "product_loaded");
-                } else {
-                    emitState("", "");
+                ProductDetails found = productDetailsList.get(0);
+                if (getPrimaryOneTimeOffer(found) != null) {
+                    cacheProductDetails(found);
+                    if (emitAfter) {
+                        emitState("refresh", "product_loaded");
+                    } else {
+                        emitState("", "");
+                    }
+                } else if (emitAfter) {
+                    emitState("refresh", "product_unavailable");
                 }
             } else if (emitAfter) {
                 emitState(
@@ -813,12 +842,20 @@ public class RiveraPlayBillingManager implements PurchasesUpdatedListener {
         activity.runOnUiThread(() -> {
             if (destroyed || billingClient == null || details == null) return;
             try {
-                BillingFlowParams.ProductDetailsParams pdParams =
+                ProductDetails.OneTimePurchaseOfferDetails offer = getPrimaryOneTimeOffer(details);
+                if (offer == null) {
+                    emitState("purchase", "product_unavailable");
+                    return;
+                }
+                BillingFlowParams.ProductDetailsParams.Builder pdBuilder =
                     BillingFlowParams.ProductDetailsParams.newBuilder()
-                        .setProductDetails(details)
-                        .build();
+                        .setProductDetails(details);
+                String offerToken = offer.getOfferToken();
+                if (offerToken != null && !offerToken.isEmpty()) {
+                    pdBuilder.setOfferToken(offerToken);
+                }
                 BillingFlowParams flowParams = BillingFlowParams.newBuilder()
-                    .setProductDetailsParamsList(Collections.singletonList(pdParams))
+                    .setProductDetailsParamsList(Collections.singletonList(pdBuilder.build()))
                     .build();
                 BillingResult result = billingClient.launchBillingFlow(activity, flowParams);
                 int code = result.getResponseCode();
