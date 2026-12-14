@@ -12,7 +12,6 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
-import { formatTimecode } from '../audio/audioUtils';
 import { useTrackPointerReorder } from '../hooks/useTrackPointerReorder';
 import { TranslationDict } from '../i18n/translations';
 import { PracticeTrack } from '../types/studio';
@@ -168,8 +167,6 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
               const isSelected = tr.id === activeTrackId;
               const isHeld = draggingId === tr.id;
               const anotherHeld = draggingId !== null && !isHeld;
-              const effBpm = Math.round((tr.preset.bpm || 100) * tr.preset.speed);
-
               return (
                 <div
                   key={tr.id}
@@ -178,7 +175,7 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
                   onMouseEnter={() => onPrewarmTrack?.(tr.id)}
                   onPointerDown={(e) => {
                     onPrewarmTrack?.(tr.id);
-                    startHold(e, tr.id, 300);
+                    startHold(e, tr.id, 240);
                   }}
                   onContextMenu={(e) => e.preventDefault()}
                   onClick={() => {
@@ -234,9 +231,6 @@ export const PlaylistTracksView: React.FC<PlaylistTracksViewProps> = React.memo(
                       }`}
                     >
                       {tr.title}
-                    </p>
-                    <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400 mt-0.5">
-                      {formatTimecode(tr.duration)} · {effBpm} BPM
                     </p>
                   </div>
 

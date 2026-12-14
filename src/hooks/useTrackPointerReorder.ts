@@ -27,6 +27,8 @@ export function useTrackPointerReorder({
   const dragOrderIdsRef = useRef<string[] | null>(null);
   const justDraggedRef = useRef<boolean>(false);
   const justDraggedTimerRef = useRef<number | null>(null);
+  const autoScrollFrameRef = useRef<number | null>(null);
+  const lastPointerYRef = useRef<number | null>(null);
 
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
@@ -49,6 +51,101 @@ export function useTrackPointerReorder({
     }
   }, []);
 
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollFrameRef.current !== null) {
+      cancelAnimationFrame(autoScrollFrameRef.current);
+      autoScrollFrameRef.current = null;
+    }
+    lastPointerYRef.current = null;
+  }, []);
+
+  const updateOrderAtY = useCallback((y: number) => {
+    const activeDragId = draggingIdRef.current;
+    const currentOrder = dragOrderIdsRef.current;
+    if (!activeDragId || !currentOrder || currentOrder.length < 2) return;
+
+    const currentIdx = currentOrder.indexOf(activeDragId);
+    if (currentIdx === -1) return;
+
+    let targetIdx = currentIdx;
+    for (let i = 0; i < currentOrder.length; i++) {
+      const id = currentOrder[i];
+      if (id === activeDragId) continue;
+      const el = rowRefs.current.get(id);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const midY = (rect.top + rect.bottom) / 2;
+      if (i < currentIdx && y < midY) {
+        targetIdx = i;
+        break;
+      }
+      if (i > currentIdx && y > midY) {
+        targetIdx = i;
+      }
+    }
+
+    if (targetIdx !== currentIdx) {
+      const nextOrder = [...currentOrder];
+      nextOrder.splice(currentIdx, 1);
+      nextOrder.splice(targetIdx, 0, activeDragId);
+      dragOrderIdsRef.current = nextOrder;
+      setDragOrderIds(nextOrder);
+    }
+  }, []);
+
+  const runAutoScroll = useCallback(() => {
+    const activeDragId = draggingIdRef.current;
+    const currentY = lastPointerYRef.current;
+    if (!activeDragId || currentY === null) {
+      autoScrollFrameRef.current = null;
+      return;
+    }
+
+    const viewportHeight = window.innerHeight;
+    const EDGE_ZONE = 75;
+    const MAX_SPEED = 14;
+    let delta = 0;
+
+    if (currentY < EDGE_ZONE) {
+      const ratio = Math.max(0, (EDGE_ZONE - currentY) / EDGE_ZONE);
+      delta = -Math.round(ratio * MAX_SPEED);
+      if (delta === 0) delta = -2;
+    } else if (currentY > viewportHeight - EDGE_ZONE) {
+      const ratio = Math.max(0, (currentY - (viewportHeight - EDGE_ZONE)) / EDGE_ZONE);
+      delta = Math.round(ratio * MAX_SPEED);
+      if (delta === 0) delta = 2;
+    }
+
+    if (delta !== 0) {
+      const draggedEl = rowRefs.current.get(activeDragId);
+      let scrolled = false;
+      let parent = draggedEl?.parentElement;
+      while (parent && parent !== document.body && parent !== document.documentElement) {
+        const style = window.getComputedStyle(parent);
+        if (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+          parent.scrollHeight > parent.clientHeight
+        ) {
+          const prev = parent.scrollTop;
+          parent.scrollTop += delta;
+          if (parent.scrollTop !== prev) {
+            scrolled = true;
+            break;
+          }
+        }
+        parent = parent.parentElement;
+      }
+
+      if (!scrolled) {
+        window.scrollBy({ top: delta, behavior: 'instant' as ScrollBehavior });
+      }
+
+      updateOrderAtY(currentY);
+    }
+
+    autoScrollFrameRef.current = requestAnimationFrame(runAutoScroll);
+  }, [updateOrderAtY]);
+
   useEffect(() => {
     return () => {
       if (justDraggedTimerRef.current !== null) {
@@ -56,12 +153,14 @@ export function useTrackPointerReorder({
         justDraggedTimerRef.current = null;
       }
       clearHoldTimer();
+      stopAutoScroll();
     };
-  }, [clearHoldTimer]);
+  }, [clearHoldTimer, stopAutoScroll]);
 
   useEffect(() => {
     if (!isActive) {
       clearHoldTimer();
+      stopAutoScroll();
       pointerStateRef.current = null;
       draggingIdRef.current = null;
       dragOrderIdsRef.current = null;
@@ -88,37 +187,11 @@ export function useTrackPointerReorder({
       if (!activeDragId) return;
       if (pending && e.pointerId !== pending.pointerId) return;
 
-      const currentOrder = dragOrderIdsRef.current;
-      if (!currentOrder || currentOrder.length < 2) return;
+      lastPointerYRef.current = e.clientY;
+      updateOrderAtY(e.clientY);
 
-      const currentIdx = currentOrder.indexOf(activeDragId);
-      if (currentIdx === -1) return;
-
-      const y = e.clientY;
-      let targetIdx = currentIdx;
-
-      for (let i = 0; i < currentOrder.length; i++) {
-        const id = currentOrder[i];
-        if (id === activeDragId) continue;
-        const el = rowRefs.current.get(id);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        const midY = (rect.top + rect.bottom) / 2;
-        if (i < currentIdx && y < midY) {
-          targetIdx = i;
-          break;
-        }
-        if (i > currentIdx && y > midY) {
-          targetIdx = i;
-        }
-      }
-
-      if (targetIdx !== currentIdx) {
-        const nextOrder = [...currentOrder];
-        nextOrder.splice(currentIdx, 1);
-        nextOrder.splice(targetIdx, 0, activeDragId);
-        dragOrderIdsRef.current = nextOrder;
-        setDragOrderIds(nextOrder);
+      if (autoScrollFrameRef.current === null) {
+        autoScrollFrameRef.current = requestAnimationFrame(runAutoScroll);
       }
     };
 
@@ -127,6 +200,7 @@ export function useTrackPointerReorder({
       if (pending && e.pointerId !== pending.pointerId) return;
 
       clearHoldTimer();
+      stopAutoScroll();
       pointerStateRef.current = null;
 
       if (draggingIdRef.current) {
@@ -141,7 +215,7 @@ export function useTrackPointerReorder({
         justDraggedTimerRef.current = window.setTimeout(() => {
           justDraggedRef.current = false;
           justDraggedTimerRef.current = null;
-        }, 120);
+        }, 150);
       }
 
       draggingIdRef.current = null;
@@ -159,8 +233,9 @@ export function useTrackPointerReorder({
       window.removeEventListener('pointerup', finishDrag);
       window.removeEventListener('pointercancel', finishDrag);
       clearHoldTimer();
+      stopAutoScroll();
     };
-  }, [clearHoldTimer, isActive]);
+  }, [clearHoldTimer, isActive, runAutoScroll, stopAutoScroll, updateOrderAtY]);
 
   useEffect(() => {
     if (!draggingId) return;
@@ -174,7 +249,7 @@ export function useTrackPointerReorder({
   }, [draggingId]);
 
   const startHold = useCallback(
-    (e: React.PointerEvent, trackId: string, delayMs = 300) => {
+    (e: React.PointerEvent, trackId: string, delayMs = 240) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
       clearHoldTimer();
       pointerStateRef.current = {
@@ -192,11 +267,15 @@ export function useTrackPointerReorder({
         const initialIds = tracksRef.current.map((tr) => tr.id);
         draggingIdRef.current = trackId;
         dragOrderIdsRef.current = initialIds;
+        lastPointerYRef.current = pointerStateRef.current?.startY ?? null;
         setDraggingId(trackId);
         setDragOrderIds(initialIds);
+        if (autoScrollFrameRef.current === null) {
+          autoScrollFrameRef.current = requestAnimationFrame(runAutoScroll);
+        }
       }, delayMs);
     },
-    [clearHoldTimer]
+    [clearHoldTimer, runAutoScroll]
   );
 
   const registerRowRef = useCallback((trackId: string, el: HTMLDivElement | null) => {

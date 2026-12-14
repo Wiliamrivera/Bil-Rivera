@@ -769,6 +769,27 @@ export default function App() {
     [commitSetlists]
   );
 
+  const handleReorderSetlist = useCallback(
+    (setlistId: string, orderedIds: string[]) => {
+      const isNewEditSession = !sessionEditedSetlistsRef.current.has(setlistId);
+      if (isNewEditSession) {
+        sessionEditedSetlistsRef.current.add(setlistId);
+      }
+      const next = setlistsRef.current.map((sl) => {
+        if (sl.id !== setlistId) return sl;
+        const alphaIds = sortTrackIdsByTitle(orderedIds, tracksRef.current);
+        return {
+          ...sl,
+          trackIds: orderedIds,
+          previousTrackIds: isNewEditSession ? sl.trackIds : sl.previousTrackIds,
+          isCustomOrder: !arraysEqual(orderedIds, alphaIds),
+        };
+      });
+      commitSetlists(next);
+    },
+    [commitSetlists]
+  );
+
   const handleSortSetlistAlphabetical = useCallback(
     (setlistId: string) => {
       sessionEditedSetlistsRef.current.delete(setlistId);
@@ -1808,6 +1829,7 @@ export default function App() {
             onDeleteSetlist={handleDeleteSetlist}
             onToggleTrackInSetlist={handleToggleTrackInSetlist}
             onMoveTrackInSetlist={handleMoveTrackInSetlist}
+            onReorderSetlist={handleReorderSetlist}
             onSortSetlistAlphabetical={handleSortSetlistAlphabetical}
             onResetSetlistOrder={handleResetSetlistOrder}
             onRequestRenameTrack={handleRequestRenameTrack}

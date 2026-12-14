@@ -20,13 +20,11 @@ import {
   ShieldCheck,
   Sun,
   Trash2,
-  Volume2,
-  Wifi,
-  WifiOff,
+  Music2,
   X,
 } from 'lucide-react';
 import { FreemiumBillingState } from '../hooks/useFreemiumBilling';
-import { useOnlineStatus, usePWAUpdate } from '../hooks/usePWAInstall';
+import { usePWAUpdate } from '../hooks/usePWAInstall';
 import { TranslationDict } from '../i18n/translations';
 import {
   APP_VERSION,
@@ -141,7 +139,6 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     onOpenUnlock,
     onRestorePurchase,
   }) => {
-    const isOnline = useOnlineStatus();
     const { needRefresh } = usePWAUpdate();
 
     const [storageUsage, setStorageUsage] = useState<StoredAudioUsageStats>({
@@ -244,6 +241,17 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
       }
     };
 
+    useEffect(() => {
+      if (!confirmClearOpen) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && !isClearingStorage) {
+          setConfirmClearOpen(false);
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [confirmClearOpen, isClearingStorage]);
+
     const formattedUsageSize = formatStorageBytes(storageUsage.importedBytes, settings.language);
     const savedTracksSummary =
       storageUsage.importedCount === 0
@@ -251,12 +259,6 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
         : storageUsage.importedCount === 1
           ? t.settings.savedTracksOne
           : t.settings.savedTracksMany.replace('{count}', String(storageUsage.importedCount));
-
-    const offlineStatusMessage = isNativeShell
-      ? t.settings.offlineReadyNative
-      : isOnline
-        ? t.settings.offlineReadyConnected
-        : t.settings.offlineReadyOffline;
 
     // Developer-only link handlers (used strictly if ENABLE_DEV_SETTINGS_TOOLS is enabled)
     const showCopiedState = () => {
@@ -603,22 +605,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           </div>
         </section>
 
-        {/* 2. Áudio */}
-        <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-4 sm:p-5 flex flex-col gap-2.5 shadow-xs dark:shadow-none">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
-              <Volume2 className="w-4 h-4" />
-            </div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-              {t.settings.sectionAudio}
-            </h3>
-          </div>
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
-            {t.settings.audioLiveNote}
-          </p>
-        </section>
-
-        {/* 3. Uso offline e armazenamento */}
+        {/* 2. Armazenamento */}
         <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-4 sm:p-5 flex flex-col gap-4 shadow-xs dark:shadow-none">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
@@ -629,43 +616,23 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
             </h3>
           </div>
 
-          <div className="divide-y divide-[var(--surface-border-subtle)]">
-            <div className="pb-3.5 flex items-start gap-3">
-              <div className="mt-0.5 text-slate-500 dark:text-zinc-400 shrink-0">
-                {isOnline || isNativeShell ? (
-                  <Wifi className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                )}
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-                  {t.settings.offlineStatusLabel}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-slate-500 dark:text-zinc-400">
+                {t.settings.savedMusicUsageLabel}
+              </p>
+              <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-100 mt-0.5">
+                {loadingStorage ? '...' : savedTracksSummary}
+              </p>
+              {!loadingStorage && storageUsage.importedCount === 0 && (
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                  {t.settings.demoIncludedNote}
                 </p>
-                <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-100 mt-0.5 leading-snug">
-                  {offlineStatusMessage}
-                </p>
-              </div>
+              )}
             </div>
-
-            <div className="pt-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-slate-500 dark:text-zinc-400">
-                  {t.settings.savedMusicUsageLabel}
-                </p>
-                <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-100 mt-0.5">
-                  {loadingStorage ? '...' : savedTracksSummary}
-                </p>
-                {!loadingStorage && storageUsage.importedCount === 0 && (
-                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-                    {t.settings.demoIncludedNote}
-                  </p>
-                )}
-              </div>
-              <span className="font-mono tabular-nums text-sm sm:text-base font-bold text-slate-900 dark:text-zinc-100 shrink-0">
-                {loadingStorage ? '--' : formattedUsageSize}
-              </span>
-            </div>
+            <span className="font-mono tabular-nums text-sm sm:text-base font-bold text-slate-900 dark:text-zinc-100 shrink-0">
+              {loadingStorage ? '--' : formattedUsageSize}
+            </span>
           </div>
 
           {clearSuccessNotice && (
@@ -687,7 +654,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
           )}
         </section>
 
-        {/* 4. Atualizações */}
+        {/* 3. Atualizações */}
         <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-4 sm:p-5 flex flex-col gap-3 shadow-xs dark:shadow-none">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
@@ -820,6 +787,26 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
             )}
           </section>
         )}
+
+        {/* 4. Sinopse do Aplicativo */}
+        <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-4 sm:p-5 flex flex-col gap-3 shadow-xs dark:shadow-none">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-700 dark:text-amber-400 shrink-0">
+              <Music2 className="w-4 h-4" />
+            </div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              {t.settings.sectionSynopsis}
+            </h3>
+          </div>
+
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-zinc-300 leading-relaxed">
+            {t.settings.synopsisLead}
+          </p>
+
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-zinc-300 leading-relaxed">
+            {t.settings.synopsisFeatures}
+          </p>
+        </section>
 
         {/* 5. Sobre */}
         <section className="bg-[var(--surface-card)] border border-[var(--surface-border-subtle)] rounded-xl p-4 sm:p-5 flex flex-col gap-3.5 shadow-xs dark:shadow-none">
@@ -1005,16 +992,22 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
                 </li>
               </ul>
 
-              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                {t.settings.clearConfirmKeepNote}
-              </p>
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 flex flex-col gap-1 text-xs">
+                <p className="font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.settings.clearConfirmKeepTitle}</span>
+                </p>
+                <p className="text-emerald-900/80 dark:text-emerald-200/90 leading-relaxed">
+                  {t.settings.clearConfirmKeepNote}
+                </p>
+              </div>
 
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
                   type="button"
                   disabled={isClearingStorage}
                   onClick={() => setConfirmClearOpen(false)}
-                  className="min-h-[44px] px-4 rounded-xl bg-[var(--surface-control)] border border-[var(--surface-border)] text-xs sm:text-sm font-semibold text-slate-800 dark:text-zinc-200 hover:border-slate-400 dark:hover:border-zinc-500 cursor-pointer disabled:opacity-40"
+                  className="min-h-[46px] px-4 rounded-xl bg-[var(--surface-control)] border border-[var(--surface-border)] text-xs sm:text-sm font-semibold text-slate-800 dark:text-zinc-200 hover:border-slate-400 dark:hover:border-zinc-500 cursor-pointer disabled:opacity-40 transition-colors"
                 >
                   {t.settings.clearConfirmCancel}
                 </button>
@@ -1022,7 +1015,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
                   type="button"
                   disabled={isClearingStorage}
                   onClick={() => void handleConfirmClearStorage()}
-                  className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  className="min-h-[46px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors shadow-sm"
                 >
                   {isClearingStorage && <Loader2 className="w-4 h-4 shrink-0 animate-spin" />}
                   <span>
